@@ -25,16 +25,38 @@ itself the responder -- boot ROM and UART reads.
 
 ## Status
 
-Bring-up. `M68kProbeTop` holds the 68SEC000 in reset and exercises UART1:
-verified on hardware, banner out plus a clean echo of 11 test bytes including
-`00`, `FF`, `AA` and `55`. 183 LEs, 11.3ns setup slack.
+Working. The MC68SEC000 boots from the FPGA's M9K boot ROM into a monitor over
+UART1, and the full 512KB of SRAM passes an address-as-data test:
 
-The glue proper is built and the CPU runs from it: `M68kGlueTop` fetches the
-reset vector correctly, terminates cycles with `/DTACK`, and reads its boot ROM
-out of M9K. It does not reach the banner, because **D7 is open at the
-CPU's pin** -- found with a bus trace, then localised electrically by driving the
-SRAM with the CPU tri-stated, where all 16 bits pass. So the joint to reflow is
-`U1.53`. See `docs/board-notes.md`. That is a solder joint, not RTL.
+```
+68SEC000 MONITOR
+  ROM, decode, /DTACK and UART1 all working; no stack used yet.
+stack memory ok
+sram test (address-as-data, 512K)... pass
+> M 100000
+100000: 00 10 00 00 00 10 00 04 00 10 00 08 00 10 00 0C  ................
+```
+
+Getting here needed one board fix: **D7 was open at the CPU's pin**. It was
+found with a bus trace -- the CPU read `$46FC` as `$467C`, which is `not.w #imm`
+and therefore an illegal addressing mode, so it vectored through `$010` -- and
+then localised electrically by driving the SRAM with the CPU tri-stated, where
+all sixteen bits passed. That pointed at `U1.53` rather than the module or the
+SRAM, and reflowing it fixed it. See `docs/board-notes.md`.
+
+Monitor commands:
+
+| command | does |
+|---|---|
+| `M <addr>` | dump 16 bytes, hex and ASCII |
+| `D <addr> <bb> ...` | deposit bytes |
+| `G <addr>` | call it; an `rts` comes back to the prompt |
+| `T` | rerun the SRAM test |
+| `?` | help |
+
+Exceptions are reported rather than silent -- `EXCEPTION sr=2700 pc=00100000`
+-- and return to the prompt, with separate handlers for the seven-word bus and
+address error frames.
 
 Memory map, decoding on A23-A20:
 

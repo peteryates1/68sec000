@@ -161,7 +161,7 @@ Minimal alternative for bring-up: 1k series resistors in `TXD` and `RTS#`.
 What is already correct: `V3` has its own 0.1uF to ground on both (C1, C3),
 which is the right 5V-mode wiring, and both bridges have a `TNOW` activity LED.
 
-## D7 is open between the FPGA and the CPU
+## D7 was open at the CPU's pin (fixed)
 
 Found by the bus spy (`sbt fitM68kSpy busSpy`), not by probing. The CPU runs --
 reset, clock, `/DTACK`, address decode and ROM reads are all correct -- but it
@@ -257,6 +257,11 @@ MC68SEC000's D7 on a hand-soldered QFP-64 at 0.8mm pitch. Reflow that pin.
 
 `J5.6` is a 2.54mm pin on the same net, so continuity from `J5.6` to `U1.53`
 confirms it without probing two sets of fine-pitch pads.
+
+**Resolved**: `U1.53` was reflowed and the CPU now boots into the monitor with
+the full 512KB of SRAM passing an address-as-data test. The whole diagnosis was
+done without a meter -- a bus trace to find the symptom, then an FPGA-driven
+SRAM test to decide which side of the net it was on.
 
 Two notes on the tester, both of which cost a build to learn:
 
