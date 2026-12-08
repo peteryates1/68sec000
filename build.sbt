@@ -8,8 +8,13 @@
 // bus and drives only the strobes, /DTACK and -- for boot ROM and UART reads -- the data bus.
 //
 // Usage:
+//   sbt bootRom                   assemble firmware/m68k/boot.S -> boot.bin
+//   sbt fitM68kGlue               compile the glue (assembles the boot ROM first)
+//   sbt programM68kGlue           load it over JTAG (volatile SRAM configuration)
+//   sbt fitM68kSpy                compile the diagnostic twin of the glue
+//   sbt busSpy                    load it and decode the bus trace it reports
 //   sbt fitM68kProbe              compile the bring-up bitstream
-//   sbt programM68kProbe          load it over JTAG (volatile SRAM configuration)
+//   sbt programM68kProbe          load it over JTAG
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -44,6 +49,20 @@ ThisBuild / jtagCable  := sys.props.getOrElse("jtagCable", "USB-Blaster")
 // would give. UART0 is wired identically but does not enumerate (see docs/board-notes.md).
 ThisBuild / serialPort := sys.props.getOrElse("serialPort", "/dev/ttyUSB0")
 
+lazy val m68kPrefix = settingKey[String]("GNU binutils program prefix for m68k")
+
+// Debian's binutils-m68k-linux-gnu. The "linux-gnu" in the name is cosmetic here: only as, ld
+// and objcopy are used, with an explicit linker script and a flat binary out, so nothing
+// Linux-specific is involved.
+ThisBuild / m68kPrefix := sys.props.getOrElse("m68kPrefix", "m68k-linux-gnu-")
+
+lazy val bootRom = taskKey[File]("assemble firmware/m68k/boot.S into boot.bin")
+lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
+lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
+lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
+lazy val generateM68kSpy = taskKey[Unit]("generate Verilog for the bus-spy variant of the glue")
+lazy val fitM68kSpy = taskKey[Unit]("full Quartus compile of the bus-spy variant")
+lazy val busSpy = taskKey[Unit]("load the spy bitstream and decode the bus trace it reports")
 lazy val generateM68kProbe = taskKey[Unit]("generate Verilog for the bring-up bitstream")
 lazy val fitM68kProbe      = taskKey[Unit]("full Quartus compile of the bring-up bitstream")
 lazy val programM68kProbe  = taskKey[Unit]("configure the FPGA with the probe over JTAG")
@@ -83,6 +102,80 @@ def programImage(bin: File, boardDir: File, image: String, cable: String, log: L
                   l => log.error(l))
   if (rc != 0) sys.error(s"quartus_pgm failed (exit $rc) -- is the USB-Blaster readable? " +
                          s"jtagconfig should list the device")
+}
+
+// The boot ROM is a *generation-time* input: Cyclone IV initialises M9K from the programming
+// file, so the firmware has to exist before the Verilog is written. Expressing that as a task
+// dependency makes the wrong order impossible rather than merely documented.
+bootRom := {
+  val log  = streams.value.log
+  val fw   = (ThisBuild / baseDirectory).value / "firmware" / "m68k"
+  val pfx  = m68kPrefix.value
+  val src  = fw / "boot.S"
+  val ld   = fw / "m68k.ld"
+  val obj  = fw / "boot.o"
+  val elf  = fw / "boot.elf"
+  val bin  = fw / "boot.bin"
+  val stale = !bin.exists() || Seq(src, ld).exists(_.lastModified() > bin.lastModified())
+  if (!stale) { log.debug("boot.bin up to date"); bin }
+  else {
+    def run(cmd: Seq[String]): Unit = {
+      log.info(cmd.mkString(" "))
+      val rc = Process(cmd, fw) ! ProcessLogger(l => log.info(l), l => log.error(l))
+      if (rc != 0) sys.error(s"${cmd.head} failed (exit $rc) -- is binutils-m68k-linux-gnu " +
+                             s"installed? Override with -Dm68kPrefix=<prefix>")
+    }
+    run(Seq(pfx + "as", "-m68000", "-o", obj.getAbsolutePath, src.getAbsolutePath))
+    run(Seq(pfx + "ld", "-T", ld.getAbsolutePath, "-o", elf.getAbsolutePath, obj.getAbsolutePath))
+    run(Seq(pfx + "objcopy", "-O", "binary", elf.getAbsolutePath, bin.getAbsolutePath))
+    log.info(s"boot.bin: ${bin.length()} bytes")
+    bin
+  }
+}
+
+generateM68kGlue := Def.taskDyn {
+  val _ = bootRom.value
+  (hdl / Compile / runMain).toTask(" m68k.boards.M68kGlueTopVerilog")
+}.value
+
+fitM68kGlue := {
+  generateM68kGlue.value
+  quartusCompile(quartusBin.value,
+                 (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k",
+                 "m68k_glue", streams.value.log)
+}
+
+programM68kGlue := {
+  val boardDir = (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k"
+  programImage(quartusBin.value, boardDir, "m68k_glue.sof", jtagCable.value, streams.value.log)
+}
+
+generateM68kSpy := Def.taskDyn {
+  val _ = bootRom.value
+  (hdl / Compile / runMain).toTask(" m68k.boards.M68kGlueSpyVerilog")
+}.value
+
+fitM68kSpy := {
+  generateM68kSpy.value
+  quartusCompile(quartusBin.value,
+                 (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k-spy",
+                 "m68k_spy", streams.value.log)
+}
+
+// Loads the spy and decodes what it reports. One task rather than two because the trace only
+// exists in the window just after configuration -- the host has to already be listening.
+busSpy := {
+  val log  = streams.value.log
+  val base = (ThisBuild / baseDirectory).value
+  val sof  = base / "boards" / "coreep4ce6-m68k-spy" / "output_files" / "m68k_spy.sof"
+  if (!sof.exists()) sys.error(s"$sof does not exist -- run `sbt fitM68kSpy` first")
+  val cmd = Seq("python3", "-I", "-B", (base / "tools" / "busspy.py").getAbsolutePath,
+                "--port", serialPort.value, "--sof", sof.getAbsolutePath,
+                "--quartus", quartusTool(quartusBin.value, "quartus_pgm"),
+                "--cable", jtagCable.value)
+  log.info(cmd.mkString(" "))
+  val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"busspy.py failed (exit $rc)")
 }
 
 generateM68kProbe := Def.taskDyn {

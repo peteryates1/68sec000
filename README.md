@@ -29,8 +29,13 @@ Bring-up. `M68kProbeTop` holds the 68SEC000 in reset and exercises UART1:
 verified on hardware, banner out plus a clean echo of 11 test bytes including
 `00`, `FF`, `AA` and `55`. 183 LEs, 11.3ns setup slack.
 
-Next: the glue proper -- 68k bus interface, `/DTACK` generation, an M9K boot
-ROM and a monitor. Planned memory map, decoding on A23-A20:
+The glue proper is built and the CPU runs from it: `M68kGlueTop` fetches the
+reset vector correctly, terminates cycles with `/DTACK`, and reads its boot ROM
+out of M9K. It does not reach the banner, because **D7 is open between the FPGA
+and the CPU** -- diagnosed from a bus trace rather than a probe, see
+`docs/board-notes.md`. That is a solder joint, not RTL.
+
+Memory map, decoding on A23-A20:
 
 | range | contents |
 |---|---|
@@ -42,8 +47,13 @@ ROM and a monitor. Planned memory map, decoding on A23-A20:
 
 | task | does |
 |---|---|
-| `sbt fitM68kProbe` | compile the bring-up bitstream |
-| `sbt programM68kProbe` | load it over JTAG (volatile -- gone at power-down) |
+| `sbt bootRom` | assemble `firmware/m68k/boot.S` into `boot.bin` |
+| `sbt fitM68kGlue` | compile the glue (assembles the boot ROM first) |
+| `sbt programM68kGlue` | load it over JTAG (volatile -- gone at power-down) |
+| `sbt fitM68kSpy` | compile the diagnostic twin: identical RTL with `spy` set |
+| `sbt busSpy` | load it and decode the bus trace it reports |
+| `sbt fitM68kProbe` | compile the bring-up bitstream (CPU held in reset) |
+| `sbt programM68kProbe` | load it over JTAG |
 
 Watching the serial port:
 

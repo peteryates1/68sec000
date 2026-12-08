@@ -1,0 +1,126 @@
+# Quartus project: M68kGlueTop in SPY mode on the MC68SEC000 + CoreEP4CE6 carrier
+# (SCH_MC68SEC000-CoreEP4CE6). Diagnostic twin of ../coreep4ce6-m68k: identical RTL, identical
+# pins, identical boot ROM, with M68kGlueTop's `spy` flag set. The FPGA records the first 16
+# bus cycles the CPU starts and streams them to the host instead of letting the CPU use the
+# UART. Decode with tools/busspy.py.
+#
+# Pin numbers come from the schematic's netlist, not the drawing: the CoreEP4CE6 module symbol
+# stores each FPGA pin number as its pin NAME, so every net gives signal -> module pin -> FPGA
+# pin directly. The full 80-signal map is in docs/board-notes.md.
+set_global_assignment -name FAMILY "Cyclone IV E"
+set_global_assignment -name DEVICE EP4CE6E22C8
+set_global_assignment -name TOP_LEVEL_ENTITY M68kGlueTop
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name STRATIX_DEVICE_IO_STANDARD "3.3-V LVTTL"
+set_global_assignment -name SDC_FILE m68k_spy.sdc
+set_global_assignment -name VERILOG_FILE generated/M68kGlueTop.v
+set_global_assignment -name ORIGINAL_QUARTUS_VERSION 18.1.1
+set_global_assignment -name LAST_QUARTUS_VERSION "18.1.1 Lite Edition"
+
+# This carrier puts the CPU's /IPL1 on pin 101, which is the device's nCEO. Quartus otherwise
+# keeps it reserved for chaining configuration across multiple devices; there is one FPGA here.
+set_global_assignment -name CYCLONEII_RESERVE_NCEO_AFTER_CONFIGURATION "USE AS REGULAR IO"
+
+# Weak pull-ups rather than plain tri-state for what this design does not assign: the microSD
+# interface and all of UART0. The SD card's CMD and DAT0-3 want pull-ups anyway, so this supplies
+# them without rework; UART0 does not enumerate (see docs/board-notes.md) and its CH340E runs at
+# 5V, so its pins are better parked than floating.
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED WITH WEAK PULL-UP"
+
+# ---- clock ----
+# Pin 23 is the dedicated clock input (CLK0), fed by the module's own 50MHz oscillator. It is on
+# the module rather than the carrier, which is why it is absent from the carrier netlist.
+set_location_assignment PIN_23 -to clk50
+
+# ---- CPU address bus, A0-A23 (inputs) ----
+# A0 is assigned even though nothing reads it, so that cpuA(n) means An with no off-by-one.
+set_location_assignment PIN_110 -to cpuA[0]
+set_location_assignment PIN_111 -to cpuA[1]
+set_location_assignment PIN_112 -to cpuA[2]
+set_location_assignment PIN_113 -to cpuA[3]
+set_location_assignment PIN_114 -to cpuA[4]
+set_location_assignment PIN_132 -to cpuA[5]
+set_location_assignment PIN_133 -to cpuA[6]
+set_location_assignment PIN_135 -to cpuA[7]
+set_location_assignment PIN_136 -to cpuA[8]
+set_location_assignment PIN_137 -to cpuA[9]
+set_location_assignment PIN_138 -to cpuA[10]
+set_location_assignment PIN_141 -to cpuA[11]
+set_location_assignment PIN_142 -to cpuA[12]
+set_location_assignment PIN_143 -to cpuA[13]
+set_location_assignment PIN_144 -to cpuA[14]
+set_location_assignment PIN_1 -to cpuA[15]
+set_location_assignment PIN_2 -to cpuA[16]
+set_location_assignment PIN_3 -to cpuA[17]
+set_location_assignment PIN_7 -to cpuA[18]
+set_location_assignment PIN_10 -to cpuA[19]
+set_location_assignment PIN_11 -to cpuA[20]
+set_location_assignment PIN_30 -to cpuA[21]
+set_location_assignment PIN_28 -to cpuA[22]
+set_location_assignment PIN_32 -to cpuA[23]
+
+# ---- shared data bus, D0-D15 (bidirectional) ----
+set_location_assignment PIN_73 -to cpuD[0]
+set_location_assignment PIN_70 -to cpuD[1]
+set_location_assignment PIN_71 -to cpuD[2]
+set_location_assignment PIN_68 -to cpuD[3]
+set_location_assignment PIN_69 -to cpuD[4]
+set_location_assignment PIN_49 -to cpuD[5]
+set_location_assignment PIN_50 -to cpuD[6]
+set_location_assignment PIN_44 -to cpuD[7]
+set_location_assignment PIN_46 -to cpuD[8]
+set_location_assignment PIN_42 -to cpuD[9]
+set_location_assignment PIN_43 -to cpuD[10]
+set_location_assignment PIN_38 -to cpuD[11]
+set_location_assignment PIN_39 -to cpuD[12]
+set_location_assignment PIN_33 -to cpuD[13]
+set_location_assignment PIN_34 -to cpuD[14]
+set_location_assignment PIN_31 -to cpuD[15]
+
+# ---- CPU bus control the FPGA reads ----
+set_location_assignment PIN_72  -to cpuAsN
+set_location_assignment PIN_75  -to cpuUdsN
+set_location_assignment PIN_74  -to cpuLdsN
+set_location_assignment PIN_77  -to cpuRwN
+set_location_assignment PIN_106 -to cpuFc[0]
+set_location_assignment PIN_105 -to cpuFc[1]
+set_location_assignment PIN_104 -to cpuFc[2]
+# /BG is a CPU OUTPUT (the CPU granting the bus), so it is read here, never driven.
+set_location_assignment PIN_83  -to cpuBgN
+
+# ---- CPU control the FPGA drives ----
+set_location_assignment PIN_87  -to cpuResetN
+set_location_assignment PIN_86  -to cpuHaltN
+set_location_assignment PIN_84  -to cpuMode
+set_location_assignment PIN_85  -to cpuClk
+set_location_assignment PIN_76  -to cpuDtackN
+set_location_assignment PIN_99  -to cpuBerrN
+set_location_assignment PIN_98  -to cpuAvecN
+set_location_assignment PIN_103 -to cpuIplN[0]
+set_location_assignment PIN_101 -to cpuIplN[1]
+set_location_assignment PIN_100 -to cpuIplN[2]
+# /BR is a CPU INPUT (an external master asking for the bus), so the FPGA drives it deasserted.
+set_location_assignment PIN_80  -to cpuBrN
+
+# ---- IS61WV25616 strobes. Its address and data come straight off the CPU bus on the PCB, so
+# ---- there is nothing to assign for those here.
+set_location_assignment PIN_65 -to sramCeN
+set_location_assignment PIN_66 -to sramOeN
+set_location_assignment PIN_59 -to sramWeN
+set_location_assignment PIN_67 -to sramUbN
+set_location_assignment PIN_64 -to sramLbN
+
+# ---- UART1 (U4, CH340E) ----
+# Directions are the OPPOSITE of the net names, which are written from the bridge's point of
+# view: UART1_TxD is the bridge's output and so this design's rxd. txd is PIN_128, not PIN_127 --
+# PIN_127 is UART1_RTSb on this board.
+# net UART1_TxD
+set_location_assignment PIN_126 -to rxd
+# net UART1_RxD
+set_location_assignment PIN_128 -to txd
+# net UART1_CTSb
+set_location_assignment PIN_129 -to ctsN
+
+# ---- status ----
+# Net "115": FPGA pin 115 -> R69 (680R) -> D69 -> 0V.
+set_location_assignment PIN_115 -to led

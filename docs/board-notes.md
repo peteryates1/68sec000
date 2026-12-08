@@ -161,6 +161,78 @@ Minimal alternative for bring-up: 1k series resistors in `TXD` and `RTS#`.
 What is already correct: `V3` has its own 0.1uF to ground on both (C1, C3),
 which is the right 5V-mode wiring, and both bridges have a `TNOW` activity LED.
 
+## D7 is open between the FPGA and the CPU
+
+Found by the bus spy (`sbt fitM68kSpy busSpy`), not by probing. The CPU runs --
+reset, clock, `/DTACK`, address decode and ROM reads are all correct -- but it
+takes an illegal-instruction exception two instructions in and never recovers.
+The trace says why:
+
+```
+  #  address   op    size      data   note
+   0  $000000   r   word      0018   ROM      <- SSP high
+   1  $000002   r   word      0000   ROM      <- SSP low  => SSP = $00180000
+   2  $000004   r   word      0000   ROM      <- PC high
+   3  $000006   r   word      0008   ROM      <- PC low   => PC  = $00000008
+   4  $000008   r   word      46FC   ROM      <- move.w #imm,%sr
+   5  $00000A   r   word      2700   ROM      <- the immediate
+   6  $17FFFE   w   none        --   SRAM     <- exception stack frame, 3 words
+   7  $17FFFA   w   none        --   SRAM
+   8  $17FFFC   w   none        --   SRAM
+   9  $000010   r   word      0000   <- vector fetch: illegal instruction
+  10  $000012   r   word      41FA   ROM
+  11  $00417A   r   word      FFFF   ROM      <- jumped to $417A, not $41FA
+```
+
+Three independent reads where the bus carried a byte with bit 7 set, and in
+every one the CPU behaved as though bit 7 were clear:
+
+| bus carried | CPU acted on | what that means |
+|---|---|---|
+| `$46FC` | `$467C` | `$467C` is `not.w #imm` -- an immediate is not alterable, so the effective address is invalid. Illegal instruction, vector 4 at `$010`. Exactly the vector fetched. |
+| `$41FA` | `$417A` | handler address from vector 4; the CPU fetched `$00417A` |
+| `$FFEA` | `$6A` | handler address from vector 11, and it then fetched `$6A6000` |
+
+Nothing in the trace contradicts it, and D15-D12 demonstrably arrive (`$FFFF`
+is decoded as a line-F opcode, vector 11, which is correct). So the fault is
+**D7 alone, stuck low as the CPU sees it**.
+
+It is not the FPGA side:
+
+- The fitter places `cpuD[7]` on PIN_44 as `bidir`, matching the netlist, with
+  no duplicate assignment.
+- The generated Verilog has one output enable for all sixteen bits --
+  `assign cpuD = _zz_cpuD ? core_readData[15:0] : 16'bz...` -- so bit 7 cannot
+  be left undriven while its neighbours are.
+- The spy reads bit 7 back as 1 through the pin's own input path, so the FPGA's
+  pad really is high.
+
+FPGA pad high, CPU input low, one net: an open between them.
+
+### Where to probe
+
+The D7 net has exactly five members:
+
+| member | what |
+|---|---|
+| `U2.2.55` | CoreEP4CE6 module pin 55 = FPGA PIN_44 |
+| `U1.53` | MC68SEC000 D7 |
+| `U5.16` | IS61WV25616 I/O7 |
+| `J5.6` | breakout header -- **a 2.54mm pin on this net** |
+| `R34` -> `D34` | the bus LED for this bit |
+
+`J5.6` is the useful one: D7 is reachable at a header pin, so continuity can be
+checked from there to the CPU's pin 53 without putting probes on two sets of
+fine-pitch pads. `U1.53` on a hand-soldered QFP-64 at 0.8mm pitch is the prime
+suspect; `U5.16` on a TSOP-II at 0.8mm is the second.
+
+`D34` is also a free indicator: the CPU sits in a tight exception loop reading
+ROM constantly, so whichever side of the break `D34` is on will show whether the
+driven segment includes the LED.
+
+If continuity from `J5.6` to both `U1.53` and `U5.16` is good, the break is on
+the module-header side instead.
+
 ## The bus LEDs
 
 Every LED is in series with its own 680R, so **they can simply be left

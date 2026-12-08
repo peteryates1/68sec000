@@ -23,6 +23,12 @@ set_output_delay -clock clk50 -min $boardTraceMinNs [get_ports {txd led}]
 # register in the path and nothing to time. They are listed as false paths rather than left out,
 # so that a future edit which makes one of them dynamic produces an unconstrained-path warning
 # here instead of passing silently.
-set staticOutputs {cpuResetN cpuHaltN cpuMode cpuDtackN cpuBerrN cpuAvecN cpuIplN[*] cpuBgN \
+set staticOutputs {cpuResetN cpuHaltN cpuMode cpuDtackN cpuBerrN cpuAvecN cpuIplN[*] cpuBrN \
                    sramCeN sramOeN sramWeN sramUbN sramLbN ctsN}
 set_false_path -to [get_ports $staticOutputs]
+
+# cpuBgN is an input the probe never uses -- the CPU drives it. Constrain it so it is not an
+# unconstrained path, rather than leaving it out.
+set_input_delay -clock clk50 -max $boardTraceMaxNs [get_ports {cpuBgN}]
+set_input_delay -clock clk50 -min $boardTraceMinNs [get_ports {cpuBgN}]
+set_false_path -from [get_ports {cpuBgN}]

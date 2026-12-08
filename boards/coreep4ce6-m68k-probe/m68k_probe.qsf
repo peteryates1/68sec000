@@ -44,6 +44,9 @@ set_location_assignment PIN_98  -to cpuAvecN
 set_location_assignment PIN_103 -to cpuIplN[0]
 set_location_assignment PIN_101 -to cpuIplN[1]
 set_location_assignment PIN_100 -to cpuIplN[2]
+# /BR is a CPU input (external master requests the bus) and /BG is a CPU output (the CPU
+# grants it), so the FPGA drives the first and reads the second -- not the other way round.
+set_location_assignment PIN_80  -to cpuBrN
 set_location_assignment PIN_83  -to cpuBgN
 
 # ---- IS61WV25616 (U5) control ----

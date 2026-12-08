@@ -1,0 +1,368 @@
+package m68k.boards
+
+import spinal.core._
+import spinal.lib._
+import spinal.lib.com.uart._
+
+// Glue logic, memory controller and boot ROM for the MC68SEC000 + CoreEP4CE6 carrier.
+//
+// The carrier wires the CPU and the SRAM together directly -- address and data are one shared
+// bus, so there is no `sramA` or `sramD` here. The FPGA's job is to watch the address, drive the
+// strobes, terminate every cycle with /DTACK, and drive the data bus only when it is itself the
+// responder (boot ROM and UART reads). That makes this a much smaller component than the W65C02
+// glue, which had to mux a page table into the address path.
+//
+// Memory map, decoded on A23-A20 alone. Each region therefore mirrors across its whole 1MB
+// slot, which is deliberate: it costs nothing, and a monitor that accidentally reads $0F0000
+// gets ROM rather than a hang.
+//
+//   $000000  boot ROM, 8KB, read-only. The 68000's reset sequence reads its initial SSP from
+//            $000000 and its initial PC from $000004, so something must answer here first.
+//   $100000  SRAM, 512KB. CPU A1-A18 already reach the IS61WV25616's A0-A17 on the PCB.
+//   $F00001  UART data    (read: received byte; write: transmit byte)
+//   $F00003  UART status  (bit 0 = RX ready, bit 1 = TX busy)
+//
+// Both UART registers sit at ODD addresses so that a `move.b` asserts /LDS and lands on D7-D0 --
+// the conventional place for an 8-bit peripheral on a 16-bit 68k bus. Reads replicate the byte
+// into both lanes, so a word read works too and costs nothing.
+//
+// Signal directions worth stating, because two of them are counter-intuitive and one was
+// originally wrong here:
+//   - /BR is a CPU INPUT (an external master asking for the bus) and /BG is a CPU OUTPUT (the
+//     CPU granting it). So the FPGA drives /BR high and merely reads /BG. Getting this backwards
+//     puts two drivers on /BG the moment anything asserts /BR.
+//   - The UART nets are named from the CH340E's point of view, so the net called UART1_TxD is
+//     this component's `rxd`. See the .qsf.
+//
+// /RESET and /HALT caveat: both are bidirectional open-drain on the 68SEC000 -- the CPU drives
+// /RESET low for a RESET instruction and /HALT low on a double bus fault -- and this board has no
+// pull-up on either. They are driven push-pull here because without pull-ups high-Z would float.
+// The consequence is a hard constraint on the firmware: it must not execute RESET, and a double
+// bus fault means contention rather than a clean halt. Two 10k resistors to 3V3 would remove the
+// constraint; see docs/board-notes.md.
+// `spy` builds a diagnostic variant rather than the production one. It is an elaboration-time
+// flag, so the normal bitstream carries none of this logic. In spy mode the FPGA -- not the CPU
+// -- owns the transmitter: it records the first 16 bus cycles the CPU starts and then streams
+// them to the host as one raw binary record, decoded by tools/busspy.py. The point is to tell
+// "the CPU never fetched anything" apart from "it fetched from the wrong address" and from "it
+// came up in 8-bit mode", none of which a silent terminal distinguishes.
+class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
+  val romWords = 4096 // 8KB, 16 bits wide
+  require(rom.length == romWords, s"rom must be exactly $romWords words, got ${rom.length}")
+
+  val io = new Bundle {
+    val clk50 = in Bool() // 50MHz, CoreEP4CE6 onboard oscillator, pin 23 (CLK0)
+
+    // ---- CPU bus, observed ----
+    // A0 is included so that cpuA(n) always means An, with no off-by-one to get wrong. In
+    // 16-bit mode it carries nothing /UDS and /LDS do not already say, and nothing reads it.
+    val cpuA     = in UInt (24 bits)
+    val cpuAsN   = in Bool()
+    val cpuUdsN  = in Bool()
+    val cpuLdsN  = in Bool()
+    val cpuRwN   = in Bool()       // R/W: high = read
+    val cpuFc    = in Bits (3 bits) // unused for now; needed later for interrupt acknowledge
+    val cpuBgN   = in Bool()        // CPU output -- read only, never driven
+
+    // ---- CPU control, driven ----
+    val cpuResetN = out Bool()
+    val cpuHaltN  = out Bool()
+    val cpuMode   = out Bool()
+    val cpuClk    = out Bool()
+    val cpuDtackN = out Bool()
+    val cpuBerrN  = out Bool()
+    val cpuAvecN  = out Bool()
+    val cpuIplN   = out Bits (3 bits)
+    val cpuBrN    = out Bool()
+
+    // ---- shared data bus ----
+    val cpuD = inout(Analog(Bits(16 bits)))
+
+    // ---- IS61WV25616 strobes (address comes straight off the CPU bus) ----
+    val sramCeN = out Bool()
+    val sramOeN = out Bool()
+    val sramWeN = out Bool()
+    val sramUbN = out Bool()
+    val sramLbN = out Bool()
+
+    // ---- UART1 (U4, CH340E) ----
+    val rxd  = in Bool()
+    val txd  = out Bool()
+    val ctsN = out Bool()
+
+    // ---- status ----
+    val led = out Bool()
+  }
+  noIoPrefix()
+
+  val coreClock = ClockDomain(
+    clock     = io.clk50,
+    config    = ClockDomainConfig(clockEdge = RISING, resetKind = BOOT),
+    frequency = ClockDomain.FixedFrequency(50 MHz)
+  )
+
+  val core = new ClockingArea(coreClock) {
+    io.cpuMode  := True  // 16-bit data bus; sampled at reset, so constant is the safe choice
+    io.cpuBerrN := True  // every cycle is terminated with /DTACK instead -- see dtack below
+    io.cpuAvecN := True
+    io.cpuIplN  := B"111"
+    io.cpuBrN   := True  // no other bus master
+    io.ctsN     := False // CTS# asserted: the bridge is always clear to send
+
+    // ---- CPU clock: 50MHz / 8 = 6.25MHz, exactly 50% duty ----
+    // The 68000 needs the duty cycle, not just the frequency. Deliberately slow: a 68000 bus
+    // cycle is 4 CPU clocks = 640ns here, which is 32 clk50 ticks, so nothing downstream is
+    // remotely tight and the first thing to get right is correctness.
+    val clkDiv    = Reg(UInt(2 bits)) init 0
+    val cpuClkReg = Reg(Bool()) init False
+    clkDiv := clkDiv + 1
+    when(clkDiv === 3) { cpuClkReg := !cpuClkReg }
+    io.cpuClk := cpuClkReg
+
+    // ---- power-on reset: /RESET and /HALT together for ~168ms ----
+    // The 68000 requires both asserted simultaneously for a power-on reset, for at least 100ms.
+    // A 24-bit counter's msb sets after 8.39M ticks = 168ms at 50MHz.
+    val resetCount = Reg(UInt(24 bits)) init 0
+    val porDone    = resetCount.msb
+    when(!porDone) { resetCount := resetCount + 1 }
+    io.cpuResetN := porDone
+    io.cpuHaltN  := porDone
+
+    // ---- heartbeat on D69, so "bitstream alive" is distinguishable from "CPU alive" ----
+    val hb = Reg(UInt(25 bits)) init 0
+    hb := hb + 1
+    io.led := hb.msb
+
+    // ---- bus cycle ----
+    // The CPU's strobes are generated from cpuClk, which this component divides down from the
+    // same clk50 it is sampled in, so they are not truly asynchronous -- but they are not
+    // phase-aligned to clk50 edges either, and BufferCC costs two flip-flops. The address is
+    // sampled combinationally: the 68000 drives it a full clock before /AS falls, and /AS has
+    // then been through two more stages here, so it has been stable for well over 100ns.
+    val asN  = BufferCC(io.cpuAsN,  init = True)
+    val udsN = BufferCC(io.cpuUdsN, init = True)
+    val ldsN = BufferCC(io.cpuLdsN, init = True)
+    val rwN  = BufferCC(io.cpuRwN,  init = True)
+
+    val cycleActive = !asN
+    val region      = io.cpuA(23 downto 20)
+    val isRom       = cycleActive && region === 0x0
+    val isSram      = cycleActive && region === 0x1
+    val isIo        = cycleActive && region === 0xF
+
+    // /DTACK after a fixed settling count rather than per-region: the slowest responder is the
+    // M9K's registered read at one clk50 tick, and 3 ticks (60ns) covers that with room spare
+    // while still being far inside the 68000's window (it samples /DTACK at the end of S4, about
+    // 240ns after /AS falls at 6.25MHz).
+    val waitCount = Reg(UInt(3 bits)) init 0
+    when(cycleActive) {
+      when(waitCount =/= 7) { waitCount := waitCount + 1 }
+    } otherwise {
+      waitCount := 0
+    }
+    val ready = waitCount >= 3
+
+    // Unmapped addresses are acknowledged too, rather than left to time out into /BERR. With no
+    // bus-error handler in the firmware yet, a hang is harder to diagnose than a read of $FFFF,
+    // and this way a mistyped monitor address cannot wedge the board.
+    io.cpuDtackN := !(cycleActive && ready)
+
+    // ---- SRAM strobes ----
+    // CE# on /AS, but the write strobe on /UDS//LDS, which is the point of the 68000 asserting
+    // the data strobes a clock later than /AS on a write: data is valid by then. The IS61WV25616
+    // latches on the rising edge of WE#, which happens when the data strobes release at S7,
+    // while the CPU is still driving data.
+    io.sramCeN := !isSram
+    io.sramOeN := !(isSram && rwN)
+    io.sramWeN := !(isSram && !rwN && (!udsN || !ldsN))
+    io.sramUbN := !(isSram && !udsN)
+    io.sramLbN := !(isSram && !ldsN)
+
+    // ---- boot ROM: 4096 x 16 in M9K ----
+    // readSync, not readAsync, and that is the whole reason it fits: measured on this device, a
+    // registered read infers M9K while an asynchronous one becomes LUTs (the w65c02 project's
+    // bootstrap burns 1,166 LEs on 4KB that way). The one-tick latency is absorbed by `ready`.
+    val romMem  = Mem(Bits(16 bits), romWords) init (rom.map(v => B(v & 0xFFFF, 16 bits)))
+    val romData = romMem.readSync(io.cpuA(12 downto 1))
+
+    // ---- UART1, 115200 8N1 ----
+    val uartCtrl = new UartCtrl(UartCtrlGenerics(clockDividerWidth = 8))
+    uartCtrl.io.config.setClockDivider(115200 Hz)
+    uartCtrl.io.config.frame.dataLength := 7 // => 8 bits
+    uartCtrl.io.config.frame.parity     := UartParityType.NONE
+    uartCtrl.io.config.frame.stop       := UartStopType.ONE
+    uartCtrl.io.writeBreak := False
+    uartCtrl.io.uart.rxd := io.rxd
+    io.txd := uartCtrl.io.uart.txd
+
+    val rxData  = Reg(Bits(8 bits)) init 0
+    val rxReady = Reg(Bool()) init False
+    val txData  = Reg(Bits(8 bits)) init 0
+    val txBusy  = Reg(Bool()) init False
+
+    uartCtrl.io.read.ready   := !rxReady
+    uartCtrl.io.write.valid  := txBusy
+    uartCtrl.io.write.payload := txData
+
+    // A holding register rather than a one-tick pulse onto uartCtrl.io.write: UartCtrlTx's
+    // `ready` is not a level-sensitive Stream-ready, and a pulse gets dropped. Same pattern, and
+    // the same reason, as the w65c02 glue's uartTxBusy.
+    when(uartCtrl.io.write.fire) { txBusy := False }
+
+    // One side effect per bus cycle. Without this latch a read of the data register would
+    // consume the received byte on every clk50 tick the cycle is open -- 32 of them -- and a
+    // write would restart the transmitter just as many times.
+    val accessDone = Reg(Bool()) init False
+    when(!cycleActive) { accessDone := False }
+    val doAccess = cycleActive && ready && !accessDone
+    when(doAccess) { accessDone := True }
+
+    val ioIsStatus = io.cpuA(1)
+    when(doAccess && isIo) {
+      when(rwN) {
+        when(!ioIsStatus) { rxReady := False } // reading the data register consumes the byte
+      } otherwise {
+        // In spy mode the FPGA owns the transmitter, so a CPU write is accepted and discarded
+        // rather than fighting the dump for it.
+        if (!spy) {
+          when(!ioIsStatus) {
+            txData := io.cpuD(7 downto 0)
+            txBusy := True
+          }
+        }
+      }
+    }
+    // After the consume above, so a byte arriving in the same tick as a read is kept rather than
+    // dropped. (uartCtrl.io.read.ready gating means they cannot actually coincide, but the
+    // ordering should not be the thing holding that together.)
+    when(uartCtrl.io.read.fire) {
+      rxData  := uartCtrl.io.read.payload
+      rxReady := True
+    }
+
+    val uartStatus = B(0, 6 bits) ## txBusy ## rxReady
+
+    // ---- bus spy (diagnostic builds only) ----
+    if (spy) {
+      val entries = 32
+
+      // Everything is recorded at ONE point in the cycle -- waitCount 6, i.e. 120ns in -- rather
+      // than at the leading edge. That matters for two reasons. The 68000 asserts /UDS and /LDS a
+      // clock AFTER /AS on a write, so a leading-edge capture reports both deasserted and cannot
+      // tell a byte write from a word one. And the data bus is only meaningful once the responder
+      // (or the CPU) is driving it. 120ns is still deep inside a 640ns cycle.
+      val capture = cycleActive && waitCount === 6 && porDone
+      val capMem  = Mem(Bits(48 bits), entries)
+      val capIdx  = Reg(UInt(log2Up(entries + 1) bits)) init 0
+      val asCount = Reg(UInt(16 bits)) init 0
+      val flags   = B(0, 5 bits) ## rwN ## udsN ## ldsN
+
+      when(capture) {
+        // Saturate rather than wrap: "lots" and "exactly 65536" should not look the same.
+        when(asCount =/= U(asCount.maxValue)) { asCount := asCount + 1 }
+        when(capIdx < entries) {
+          capMem.write(capIdx.resized, flags ## io.cpuA.asBits ## io.cpuD)
+          capIdx := capIdx + 1
+        }
+      }
+
+      // Dump once, 0.67s after reset release. Capture is gated on porDone so the garbage cycle
+      // the floating bus produces while the CPU is still held in reset is not recorded.
+      val dumpWait  = Reg(UInt(25 bits)) init 0
+      val dumpArmed = dumpWait.msb
+      when(porDone && !dumpArmed) { dumpWait := dumpWait + 1 }
+
+      val perEntry = 6
+      val total    = 6 + entries * perEntry
+      val dumpIdx  = Reg(UInt(log2Up(total + 1) bits)) init 0
+      val dumping  = dumpArmed && dumpIdx < total
+
+      val off = dumpIdx - 6
+      val rec = capMem.readAsync((off / perEntry).resized)
+      val sel = off % perEntry
+
+      val recByte = Bits(8 bits)
+      recByte := rec(7 downto 0)
+      switch(sel) {
+        is(0) { recByte := rec(47 downto 40) } // flags
+        is(1) { recByte := rec(39 downto 32) } // A23-A16
+        is(2) { recByte := rec(31 downto 24) } // A15-A8
+        is(3) { recByte := rec(23 downto 16) } // A7-A0
+        is(4) { recByte := rec(15 downto 8) }  // D15-D8
+        is(5) { recByte := rec(7 downto 0) }   // D7-D0
+      }
+
+      val byteOut = Bits(8 bits)
+      byteOut := recByte
+      for ((c, i) <- "SPY2".zipWithIndex) when(dumpIdx === i) { byteOut := B(c.toInt, 8 bits) }
+      when(dumpIdx === 4) { byteOut := asCount(15 downto 8).asBits }
+      when(dumpIdx === 5) { byteOut := asCount(7 downto 0).asBits }
+
+      when(dumping && !txBusy) {
+        txData  := byteOut
+        txBusy  := True
+        dumpIdx := dumpIdx + 1
+      }
+    }
+
+    // ---- driving the shared data bus ----
+    val readByte = Bits(8 bits)
+    readByte := rxData
+    when(ioIsStatus) { readByte := uartStatus }
+
+    val readData = Bits(16 bits)
+    readData := romData
+    when(isIo) { readData := readByte ## readByte } // both lanes, so byte or word reads both work
+
+    // Named and simPublic for the same reason the w65c02 glue names its equivalent: SpinalHDL's
+    // Analog simulation does not model multi-driver contention, so a test bench cannot catch a
+    // wrongly asserted drive by looking at the bus value -- it has to watch this condition.
+    val fpgaDrivesD = (cycleActive && rwN && (isRom || isIo)).addTag(spinal.core.sim.SimPublic)
+    when(fpgaDrivesD) {
+      io.cpuD := readData
+    }
+    // Otherwise left unassigned (high-Z): the SRAM drives its own reads via OE#, and the CPU
+    // drives writes. The FPGA never contends with either.
+  }
+}
+
+// Shared by both generators below so the spy is built from byte-identical firmware.
+object M68kRomImage {
+  import java.io.File
+  import java.nio.file.Files
+
+  private val bin: File = {
+    val candidates = Seq(new File("firmware/m68k/boot.bin"), new File("../firmware/m68k/boot.bin"))
+    candidates.map(_.getCanonicalFile).find(_.isFile).getOrElse(
+      throw new RuntimeException(
+        "firmware/m68k/boot.bin not found -- run `sbt bootRom` (cwd=" +
+          new File(".").getCanonicalPath + ")"))
+  }
+
+  val bytes = Files.readAllBytes(bin.toPath).map(_ & 0xFF)
+  val words = 4096
+  val name  = bin.getName
+  require(bytes.length <= words * 2,
+    s"${bin.getName} is ${bytes.length} bytes, which does not fit an ${words * 2}-byte ROM")
+
+  // The 68000 is big-endian: the byte at an even address is the high half of the word. Padding
+  // is $FF so that an accidental fetch past the image lands on an illegal instruction rather
+  // than on $0000, which decodes as a legal (and silent) `ori.b #0,%d0`.
+  private val padded = bytes ++ Array.fill(words * 2 - bytes.length)(0xFF)
+  val image = Array.tabulate(words)(i => (padded(2 * i) << 8) | padded(2 * i + 1))
+}
+
+object M68kGlueTopVerilog extends App {
+  println(s"Baking ${M68kRomImage.bytes.length} bytes of ${M68kRomImage.name} " +
+          s"into a ${M68kRomImage.words}-word boot ROM")
+  SpinalConfig(mode = Verilog, targetDirectory = "boards/coreep4ce6-m68k/generated")
+    .generate(new M68kGlueTop(M68kRomImage.image.toSeq))
+}
+
+// Same RTL, same boot ROM, same pins -- only `spy` differs, so what it reports is what the
+// production bitstream does on the bus, not a reimplementation of it.
+object M68kGlueSpyVerilog extends App {
+  println(s"Generating the bus-spy variant from ${M68kRomImage.name}")
+  SpinalConfig(mode = Verilog, targetDirectory = "boards/coreep4ce6-m68k-spy/generated")
+    .generate(new M68kGlueTop(M68kRomImage.image.toSeq, spy = true))
+}

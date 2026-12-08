@@ -39,7 +39,8 @@ class M68kProbeTop extends Component {
     val cpuBerrN  = out Bool()
     val cpuAvecN  = out Bool()
     val cpuIplN   = out Bits(3 bits)
-    val cpuBgN    = out Bool()
+    val cpuBrN    = out Bool() // /BR is a CPU INPUT -- an external master requests the bus
+    val cpuBgN    = in  Bool() // /BG is a CPU OUTPUT -- the CPU grants it. Read, never driven.
 
     // ---- IS61WV25616 (U5): held deselected so nothing drives the shared data bus ----
     val sramCeN = out Bool()
@@ -73,7 +74,11 @@ class M68kProbeTop extends Component {
     io.cpuBerrN  := True
     io.cpuAvecN  := True
     io.cpuIplN   := B"111" // no interrupts pending
-    io.cpuBgN    := True   // no bus grant
+    // /BR deasserted: there is no other bus master. Driving this was originally the other way
+    // round -- the FPGA drove /BG, which is the CPU's own output. It caused no trouble, because
+    // with /BR weakly pulled up the CPU holds /BG high and both sides agreed, but it was one
+    // asserted /BR away from two drivers on one net.
+    io.cpuBrN    := True
     io.sramCeN   := True
     io.sramOeN   := True
     io.sramWeN   := True
