@@ -31,9 +31,10 @@ verified on hardware, banner out plus a clean echo of 11 test bytes including
 
 The glue proper is built and the CPU runs from it: `M68kGlueTop` fetches the
 reset vector correctly, terminates cycles with `/DTACK`, and reads its boot ROM
-out of M9K. It does not reach the banner, because **D7 is open between the FPGA
-and the CPU** -- diagnosed from a bus trace rather than a probe, see
-`docs/board-notes.md`. That is a solder joint, not RTL.
+out of M9K. It does not reach the banner, because **D7 is open at the
+CPU's pin** -- found with a bus trace, then localised electrically by driving the
+SRAM with the CPU tri-stated, where all 16 bits pass. So the joint to reflow is
+`U1.53`. See `docs/board-notes.md`. That is a solder joint, not RTL.
 
 Memory map, decoding on A23-A20:
 
@@ -52,6 +53,8 @@ Memory map, decoding on A23-A20:
 | `sbt programM68kGlue` | load it over JTAG (volatile -- gone at power-down) |
 | `sbt fitM68kSpy` | compile the diagnostic twin: identical RTL with `spy` set |
 | `sbt busSpy` | load it and decode the bus trace it reports |
+| `sbt fitM68kDbus` | compile the data-bus integrity tester |
+| `sbt dbusTest` | load it and read the verdict (also readable with plain picocom) |
 | `sbt fitM68kProbe` | compile the bring-up bitstream (CPU held in reset) |
 | `sbt programM68kProbe` | load it over JTAG |
 

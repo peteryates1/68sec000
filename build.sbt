@@ -11,6 +11,8 @@
 //   sbt bootRom                   assemble firmware/m68k/boot.S -> boot.bin
 //   sbt fitM68kGlue               compile the glue (assembles the boot ROM first)
 //   sbt programM68kGlue           load it over JTAG (volatile SRAM configuration)
+//   sbt fitM68kDbus               compile the data-bus integrity tester
+//   sbt dbusTest                  load it and decode what it reports
 //   sbt fitM68kSpy                compile the diagnostic twin of the glue
 //   sbt busSpy                    load it and decode the bus trace it reports
 //   sbt fitM68kProbe              compile the bring-up bitstream
@@ -60,6 +62,9 @@ lazy val bootRom = taskKey[File]("assemble firmware/m68k/boot.S into boot.bin")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
+lazy val generateM68kDbus = taskKey[Unit]("generate Verilog for the data-bus integrity tester")
+lazy val fitM68kDbus = taskKey[Unit]("full Quartus compile of the data-bus integrity tester")
+lazy val dbusTest = taskKey[Unit]("load the data-bus tester and decode what it reports")
 lazy val generateM68kSpy = taskKey[Unit]("generate Verilog for the bus-spy variant of the glue")
 lazy val fitM68kSpy = taskKey[Unit]("full Quartus compile of the bus-spy variant")
 lazy val busSpy = taskKey[Unit]("load the spy bitstream and decode the bus trace it reports")
@@ -148,6 +153,32 @@ fitM68kGlue := {
 programM68kGlue := {
   val boardDir = (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k"
   programImage(quartusBin.value, boardDir, "m68k_glue.sof", jtagCable.value, streams.value.log)
+}
+
+// No boot ROM dependency: this one holds the CPU in reset and never executes anything.
+generateM68kDbus := Def.taskDyn {
+  (hdl / Compile / runMain).toTask(" m68k.boards.M68kDbusTestTopVerilog")
+}.value
+
+fitM68kDbus := {
+  generateM68kDbus.value
+  quartusCompile(quartusBin.value,
+                 (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k-dbus",
+                 "m68k_dbus", streams.value.log)
+}
+
+dbusTest := {
+  val log  = streams.value.log
+  val base = (ThisBuild / baseDirectory).value
+  val sof  = base / "boards" / "coreep4ce6-m68k-dbus" / "output_files" / "m68k_dbus.sof"
+  if (!sof.exists()) sys.error(s"$sof does not exist -- run `sbt fitM68kDbus` first")
+  val cmd = Seq("python3", "-I", "-B", (base / "tools" / "dbustest.py").getAbsolutePath,
+                "--port", serialPort.value, "--sof", sof.getAbsolutePath,
+                "--quartus", quartusTool(quartusBin.value, "quartus_pgm"),
+                "--cable", jtagCable.value)
+  log.info(cmd.mkString(" "))
+  val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"dbustest.py failed (exit $rc)")
 }
 
 generateM68kSpy := Def.taskDyn {

@@ -230,8 +230,46 @@ suspect; `U5.16` on a TSOP-II at 0.8mm is the second.
 ROM constantly, so whichever side of the break `D34` is on will show whether the
 driven segment includes the LED.
 
-If continuity from `J5.6` to both `U1.53` and `U5.16` is good, the break is on
-the module-header side instead.
+### Localised electrically: the break is at the CPU
+
+`sbt fitM68kDbus dbusTest` settles it. `M68kDbusTestTop` holds the CPU in reset
+so its address and data buses go high-Z, makes the FPGA the bus master, and
+writes then reads back patterns through the SRAM -- a path that never touches the
+CPU's pins:
+
+```
+  wrote   read    result
+  0000    0000    ok
+  FFFF    FFFF    ok
+  AAAA    AAAA    ok
+  5555    5555    ok
+  0001 .. 8000    ok      (walking one, all 16 bits)
+
+  20 patterns, BADBITS 0000
+```
+
+`FFFF` -> `FFFF` and `0080` -> `0080` both pass, so **D7 is sound between the
+FPGA and the SRAM**. The FPGA drives it, the SRAM stores it, and it reads back.
+
+So the segment that works is FPGA/module <-> SRAM, and the device that reads D7
+as 0 is the CPU. The break is between that junction and **U1.53** -- the
+MC68SEC000's D7 on a hand-soldered QFP-64 at 0.8mm pitch. Reflow that pin.
+
+`J5.6` is a 2.54mm pin on the same net, so continuity from `J5.6` to `U1.53`
+confirms it without probing two sets of fine-pitch pads.
+
+Two notes on the tester, both of which cost a build to learn:
+
+- **The address bus is driven, not pulled up.** Every address line carries a
+  680R-plus-LED load to ground, and a ~25k internal pull-up against that divider
+  settles near the LED's forward voltage -- a level the SRAM reads as neither
+  high nor low, which would make the address unstable and the result worthless.
+  Driving it is safe precisely because the CPU is tri-stated.
+- **The report is plain ASCII and repeats forever.** The serial bridge reaches
+  the build machine by per-device USB passthrough and is not always attached, so
+  a one-shot binary record streamed microseconds after configuration is simply
+  lost. Repeating text can be read with picocom alone, needing neither the
+  passthrough nor `tools/dbustest.py`.
 
 ## The bus LEDs
 
