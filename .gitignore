@@ -1,0 +1,46 @@
+# SBT
+target/
+project/target/
+project/project/
+
+# SpinalHDL generated output
+boards/**/generated/
+
+# Quartus build artifacts
+boards/**/db/
+boards/**/incremental_db/
+boards/**/output_files/
+boards/**/*.qws
+boards/**/*.qpf
+boards/**/*.cdf
+boards/**/*_assignment_defaults.qdf
+boards/**/*.map
+boards/**/*.cof
+boards/**/*.jic
+boards/**/*.log
+boards/**/simulation/
+
+# Simulation
+simWorkspace/
+sim_workspace/
+
+# m68k build artifacts -- assembled on demand, see firmware/m68k/
+firmware/**/*.o
+firmware/**/*.elf
+firmware/**/*.bin
+firmware/**/*.map
+
+# IDE
+.idea/
+.bsp/
+.bloop/
+.metals/
+.vscode/
+project/metals.sbt
+
+# Backup files
+*.bak
+
+# Python bytecode
+__pycache__/
+*.pyc

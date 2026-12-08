@@ -1,0 +1,226 @@
+# Board notes: MC68SEC000 + CoreEP4CE6 carrier
+
+Findings from parsing the schematic's own netlist (158 parts, 173 nets, 643
+pins) rather than reading the drawing, plus what hardware has confirmed.
+
+## FPGA pin map
+
+Taken from the netlist, not typed from the drawing: the CoreEP4CE6 module symbol
+carries the FPGA pin number as its pin **name**, so every net gives
+signal -> module pin -> FPGA pin directly. 80 signals.
+
+The FPGA's own 50MHz clock is **PIN_23** (dedicated CLK0). It does not appear
+below because the oscillator is on the module, not the carrier.
+
+| signal | FPGA pin |
+|---|---|
+| `115` | PIN_115 |
+| `A0` | PIN_110 |
+| `A1` | PIN_111 |
+| `A2` | PIN_112 |
+| `A3` | PIN_113 |
+| `A4` | PIN_114 |
+| `A5` | PIN_132 |
+| `A6` | PIN_133 |
+| `A7` | PIN_135 |
+| `A8` | PIN_136 |
+| `A9` | PIN_137 |
+| `A10` | PIN_138 |
+| `A11` | PIN_141 |
+| `A12` | PIN_142 |
+| `A13` | PIN_143 |
+| `A14` | PIN_144 |
+| `A15` | PIN_1 |
+| `A16` | PIN_2 |
+| `A17` | PIN_3 |
+| `A18` | PIN_7 |
+| `A19` | PIN_10 |
+| `A20` | PIN_11 |
+| `A21` | PIN_30 |
+| `A22` | PIN_28 |
+| `A23` | PIN_32 |
+| `CD` | PIN_60 |
+| `CLK` | PIN_54 |
+| `CMD` | PIN_53 |
+| `CPU_CLK` | PIN_85 |
+| `CPU_nRESET` | PIN_87 |
+| `D0` | PIN_73 |
+| `D1` | PIN_70 |
+| `D2` | PIN_71 |
+| `D3` | PIN_68 |
+| `D4` | PIN_69 |
+| `D5` | PIN_49 |
+| `D6` | PIN_50 |
+| `D7` | PIN_44 |
+| `D8` | PIN_46 |
+| `D9` | PIN_42 |
+| `D10` | PIN_43 |
+| `D11` | PIN_38 |
+| `D12` | PIN_39 |
+| `D13` | PIN_33 |
+| `D14` | PIN_34 |
+| `D15` | PIN_31 |
+| `DAT0` | PIN_51 |
+| `DAT1` | PIN_52 |
+| `DAT2` | PIN_55 |
+| `DAT3` | PIN_58 |
+| `FC0` | PIN_106 |
+| `FC1` | PIN_105 |
+| `FC2` | PIN_104 |
+| `MODE` | PIN_84 |
+| `R/nW` | PIN_77 |
+| `UART0_CTSb` | PIN_120 |
+| `UART0_RTSb` | PIN_124 |
+| `UART0_RxD` | PIN_119 |
+| `UART0_TxD` | PIN_121 |
+| `UART1_CTSb` | PIN_129 |
+| `UART1_RTSb` | PIN_127 |
+| `UART1_RxD` | PIN_128 |
+| `UART1_TxD` | PIN_126 |
+| `nAS` | PIN_72 |
+| `nAVEC` | PIN_98 |
+| `nBERR` | PIN_99 |
+| `nBG` | PIN_83 |
+| `nBR` | PIN_80 |
+| `nDTACK` | PIN_76 |
+| `nHALT` | PIN_86 |
+| `nIPL0` | PIN_103 |
+| `nIPL1` | PIN_101 |
+| `nIPL2` | PIN_100 |
+| `nLB` | PIN_64 |
+| `nLDS` | PIN_74 |
+| `nOE` | PIN_66 |
+| `nRAME` | PIN_65 |
+| `nUB` | PIN_67 |
+| `nUDS` | PIN_75 |
+| `nWE` | PIN_59 |
+
+## Three traps in this pin map
+
+1. **The UART nets are named from the CH340E's point of view.** `UART1_TxD` is
+   the *bridge's* transmit pin and therefore an FPGA **input**; `UART1_RxD` is
+   the bridge's receive pin and an FPGA **output**. Wire them literally and you
+   get silence with nothing obviously wrong.
+2. **`txd` is PIN_128, not PIN_127.** On the w65c02 project's CoreEP4CE6 carrier
+   txd is PIN_127; here PIN_127 is `UART1_RTSb`. Copying that `.qsf` drives the
+   bridge's RTS#.
+3. **PIN_101 is the device's `nCEO`** and carries `/IPL1` here. Quartus reserves
+   nCEO after configuration for chaining across devices, so it needs
+   `CYCLONEII_RESERVE_NCEO_AFTER_CONFIGURATION "USE AS REGULAR IO"` -- the same
+   release the w65c02 CoreEP4CE6 projects need, on a different signal.
+
+Unrelated but also costly: a `.qsf` will not take Tcl-style inline comments
+(`;#`). It fails as `Error reading Quartus Prime Settings File`, naming the line
+but not what is wrong with it.
+
+## UART0 does not enumerate
+
+Both bridges are wired **identically** -- confirmed pin by pin, U3/J2 against
+U4/J3, every net structurally the same. So the fault is physical, not a
+schematic error. Both VBUS indicator LEDs (D68 for UART0, D67 for UART1) are
+lit, which puts VBUS and the CC path in the clear and moves the fault downstream
+to U3 itself or its D+/D- pair. Both are hand-solderable-but-awkward: a 16-pin
+0.8mm USB-C and an MSOP-10 at 0.5mm pitch.
+
+Parked. UART1 is enough.
+
+## Two real issues to fix
+
+### CC1/CC2 have no pull-downs on either connector
+
+`J2.A5`, `J2.B5`, `J3.A5`, `J3.B5` are all **single-pin nets**. There are no
+5.1k Rd resistors anywhere in the BOM -- the only resistor value on the board is
+680R.
+
+Neither port is a compliant USB-C sink. They work with a legacy A-to-C cable,
+because the cable's plug carries its own CC pull-up to VBUS and an A host
+supplies VBUS unconditionally. A C-to-C cable to a USB-C host should get
+nothing: the host never detects a sink and never turns VBUS on. Both LEDs being
+lit says the cables in use are the forgiving kind.
+
+Same defect as the EPM1270 board's J6 in the sibling project, so it is worth
+treating as a pattern to check for rather than a one-off.
+
+### The CH340Es run at 5V into a 3.3V FPGA
+
+`U3.7`/`U4.7` (VCC) are on `USB0_VBUS`/`USB1_VBUS`, so both bridges are powered
+from VBUS at 5V and their I/O swings 0-5V. Four signals cross to the FPGA with
+no level shifting and no series resistors:
+
+| direction | signals | problem |
+|---|---|---|
+| bridge -> FPGA | `TXD`, `RTS#` | 5V into a Cyclone IV E 3.3V input. Recommended max is 3.6V, absolute max 4.1V. The input clamp conducts and injects current into the 3.3V rail. |
+| FPGA -> bridge | `RXD`, `CTS#` | 3.3V into a CH340E input whose VIH at VCC=5V may be 0.7 x VCC = 3.5V. Marginal. |
+
+**One fix covers all four:** power the CH340Es from the board's 3.3V rail and tie
+`V3` to `VCC`, which is the CH340E datasheet's documented 3.3V arrangement. The
+bridges then only run when the board is powered, which is a fair trade.
+
+Minimal alternative for bring-up: 1k series resistors in `TXD` and `RTS#`.
+
+What is already correct: `V3` has its own 0.1uF to ground on both (C1, C3),
+which is the right 5V-mode wiring, and both bridges have a `TNOW` activity LED.
+
+## The bus LEDs
+
+Every LED is in series with its own 680R, so **they can simply be left
+unpopulated** -- no cuts, no rework.
+
+Worth doing. An address line sourcing ~1.9mA into an LED is roughly 5x the
+MC68SEC000's guaranteed `IOH` (400uA at 2.4V). It works, but it is out of the
+datasheet's drive budget, adds capacitance that caps the clock ceiling, and costs
+~50-100mA off the module's regulator with roughly half the bus lit.
+
+The topology is thoughtful and worth keeping for a handful: active-high signals
+go signal -> R -> LED -> 0V, and the 18 active-low ones go 3V3 -> R -> LED ->
+signal, so *asserted* means *lit* either way. `nAS`, `R/nW`, `CPU_CLK` and
+`CPU_nRESET` are the ones to keep.
+
+## /RESET and /HALT have no pull-ups
+
+Both are **bidirectional open-drain** on the MC68SEC000: the CPU drives `/RESET`
+low for a `RESET` instruction and `/HALT` low on a double bus fault. This board
+has no pull-up on either, and the control-line LEDs are not one (the LED blocks
+below its forward voltage).
+
+The probe is safe because it holds both low for its whole life. Once reset is
+released, an FPGA driving them push-pull will fight the CPU.
+
+**Rework: 10k to 3V3 on both**, after which the FPGA can drive them properly
+open-drain. Without it, push-pull works provided the monitor never executes
+`RESET` and never takes a double bus fault.
+
+## Things verified correct
+
+- **SRAM address mapping.** CPU A1-A18 drive SRAM A0-A17, which is right for a
+  16-bit bus: the 68k has no A0 cycle, byte lanes come from `/UDS` and `/LDS`.
+  512KB at `$x00000-$x7FFFF`.
+- **All 64 CPU pins connected**, no floating control inputs: `/BERR`, `/AVEC`,
+  `/IPL0-2`, `/DTACK`, `/HALT`, `/BR`, `/BG`, `FC0-2` all reach the FPGA. The
+  64-pin QFP has no `/BGACK`, and A0-A23 are genuinely separate pins alongside
+  `/UDS` and `/LDS`.
+- **SRAM pin 28 is NC** on the IS61WV25616 and is left unconnected.
+- **microSD**: DAT0-3, CMD, CLK, CD all to the FPGA; VDD on its own 3.3V net
+  with a 0.1uF. No pull-ups on CMD/DAT0-3, which SD wants -- enable the FPGA's
+  internal weak pull-ups in the `.qsf` rather than reworking.
+
+## A schematic-readability wart
+
+`J4`/`J5` (the 2x22 breakout headers) carry pin names from a different symbol
+library than the module symbol `U2`, so the schematic shows `J4.23` *named* `5V`
+sitting on the `3V3` net, and `J5.25` *named* `GND` on the SD card's `CLK` net.
+Connectivity is by pin number and the board demonstrably works, so this is
+cosmetic -- but it makes the schematic actively misleading to read. Worth
+renaming before any respin.
+
+## M9K inference
+
+Measured on this device, because it decides how the boot ROM is built:
+
+| read style | result |
+|---|---|
+| `mem.readSync(addr)` | inferred as M9K (the w65c02 glue uses 8,192 memory bits) |
+| `mem.readAsync(addr)` | LUTs -- the w65c02 bootstrap burns 1,166 LEs on 4KB |
+
+So the boot ROM gets a registered read and the extra cycle is absorbed in
+`/DTACK`. EP4CE6 has 276,480 memory bits, so an 8KB 16-bit-wide ROM is 24%.
