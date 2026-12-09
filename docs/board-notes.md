@@ -468,3 +468,28 @@ W 0 100000
 The CHS fields are vestigial for a type-`0C` partition -- Linux and Windows both
 address it by LBA -- but some tools still complain if they are absurd, so they
 are computed properly rather than zeroed.
+
+## The microSD card-detect switch is active low
+
+The socket is unmarked and no datasheet for it was to hand, so the SPI status
+register simply exposes the raw pin level and the polarity was established by
+looking at it both ways:
+
+| slot | `C` reports |
+|---|---|
+| card inserted | `card-detect pin reads 0` |
+| empty | `card-detect pin reads 1` |
+
+So the switch pulls the pin **down** on insertion, and the FPGA's internal weak
+pull-up supplies the high when the slot is empty -- the board has no pull-up of
+its own, which is why the `.qsf` sets `WEAK_PULL_UP_RESISTOR` on `sdCd`.
+
+`sdinit` now short-circuits on it. That is not just tidiness: with an empty slot
+the old code spent 13ms flushing and then ten CMD0 retries that could only
+fail, and reported `init failed, R1 = FF` -- which is indistinguishable from a
+card that is present but broken. It now says `no card in the slot` immediately.
+
+This was found by accident, when the card had been left sticking out of the
+socket far enough not to make contact. Worth knowing as a symptom in its own
+right: a card that is *nearly* in reads as an empty slot rather than as a
+failure.

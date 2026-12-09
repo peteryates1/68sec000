@@ -147,7 +147,54 @@ partition starts. The card this was developed against looks like:
 | 8192 - 61,034,495 | FAT32 volume, 31.25GB |
 
 8191 spare sectors is eight times the entire SRAM, so an image cannot outgrow
-the gap. Verified by installing an image and re-reading all three regions:
+the gap.
+
+**Confirmed from both sides.** The card mounts on Linux, a file was added to it
+there, and afterwards all three regions of sector 0 are untouched and the board
+still boots from it:
+
+```
+> R 0 101000
+> M 101000
+101000: 36 38 53 42 00 10 00 00 00 00 00 E6 00 10 00 00  68SB............
+> M 1011BE
+1011BE: 00 82 03 00 0C FE FF FF 00 20 00 00 00 B0 A3 03  ......... ......
+> M 1011F0
+1011F0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55 AA  ..............U.
+```
+
+The board can read what the PC wrote, too -- not with filesystem code, which is
+deliberately absent, but by walking the structures by hand with `R` and `M`.
+That walk is worth recording because it is the seed of any future FAT support
+in *loaded* code:
+
+| quantity | from | value here |
+|---|---|---|
+| partition start | MBR entry at 446, offset 8 | 8192 |
+| reserved sectors | BPB offset 14 | 32 |
+| FAT count x size | BPB offsets 16 and 36 | 2 x 14904 |
+| cluster 2 | start + reserved + FATs | 38032 |
+| sectors per cluster | BPB offset 13 | 32 |
+| cluster N | 38032 + (N-2) x 32 | |
+
+The root directory is cluster 2, so sector 38032, where the file added on Linux
+appears as a long-name entry followed by its 8.3 entry:
+
+```
+103000: 41 74 00 65 00 73 00 74 00 2E 00 0F 00 8F 74 00  At.e.s.t......t.
+103020: 54 45 53 54 20 20 20 20 54 58 54 20 00 91 CC 96  TEST    TXT ....
+103030: 89 5D 89 5D 00 00 CC 96 89 5D 03 00 0A 00 00 00  .].].....]......
+```
+
+First cluster 3 at offset 26, size 10 at offset 28. Cluster 3 is sector 38064:
+
+```
+> R 94B0 104000
+> M 104000
+104000: 54 65 73 74 20 66 69 6C 65 0A 00 00 00 00 00 00  Test file.......
+```
+
+Verified by installing an image and re-reading all three regions:
 
 ```
 > R 0 101000

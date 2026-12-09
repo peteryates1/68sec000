@@ -127,6 +127,20 @@ sc_got:
 | ---------------------------------------------------------------------------
 sdinit:
         clr.b   SDTYPE
+        | Short-circuit on the card-detect switch. With an empty slot there is nothing to talk
+        | to, and the alternative is a 13ms flush followed by ten CMD0 retries that can only
+        | fail -- reported as "init failed, R1 = FF", which is indistinguishable from a card
+        | that is present but broken.
+        |
+        | The polarity is established by observation rather than from a datasheet, because the
+        | socket is unmarked: with a card in it the pin reads 0, with the slot empty it reads 1.
+        | So the switch pulls the pin DOWN on insertion and the FPGA's internal weak pull-up
+        | supplies the high. Set in the .qsf, since the board has no pull-up of its own.
+        btst    #SPICD, SPISTA(%a6)
+        beq     si_present
+        moveq   #5, %d0              | nothing in the slot
+        rts
+si_present:
         clr.b   SDCTL                | CS released, slow clock
         bsr     sd_ctl_out
         | Flush first, then warm up, and 520 bytes rather than the spec's bare minimum of 74
@@ -385,6 +399,16 @@ cc_say:
         bsr     puts
         bra     monitor
 cc_fail:
+        bsr     sd_initfail
+        bra     monitor
+
+| Report a failed sdinit; %d0 holds its code. Shared by C and I so the two cannot drift.
+sd_initfail:
+        cmp.b   #5, %d0
+        bne     sif_code
+        lea     msg_noslot, %a0
+        bra     puts
+sif_code:
         move.l  %d0, -(%sp)
         lea     msg_cardbad, %a0
         bsr     puts
@@ -395,8 +419,7 @@ cc_fail:
         move.b  SDLASTR1, %d0
         bsr     puthex8
         lea     msg_rparen, %a0
-        bsr     puts
-        bra     monitor
+        bra     puts
 
 | R <sector> <addr> -- read one sector.  W <sector> <addr> -- write one sector.
 | Both share their argument parsing, including the destination range check: 512 bytes have to
@@ -451,6 +474,7 @@ msg_cd:       .asciz "card-detect pin reads "
 msg_card:     .asciz "card: "
 msg_sdsc:     .asciz "standard capacity, byte addressed\r\n"
 msg_sdhc:     .asciz "high capacity (SDHC/SDXC), block addressed\r\n"
+msg_noslot:   .asciz "no card in the slot\r\n"
 msg_cardbad:  .asciz "card init failed, code "
 msg_lastr1:   .asciz " (last R1 from the card: "
 msg_rparen:   .asciz ")\r\n"
@@ -503,7 +527,7 @@ msg_sdfail:   .asciz "sd error "
 bootsd:
         bsr     sdinit
         tst.b   %d0
-        bne     bs_nocard
+        bne     bs_initfail
         move.l  #SDBUF, %a1
         moveq   #0, %d4
         bsr     sdread
@@ -585,6 +609,11 @@ bs_sum:
         lea     msg_bootback, %a0
         bra     puts
 
+bs_initfail:
+        cmp.b   #5, %d0
+        bne     bs_nocard
+        lea     msg_bs_empty, %a0
+        bra     puts
 bs_nocard:
         lea     msg_bs_nocard, %a0
         bra     puts
@@ -759,13 +788,7 @@ ci_wfail:
         bsr     puts
         bra     monitor
 ci_nocard:
-        move.l  %d0, -(%sp)
-        lea     msg_cardbad, %a0
-        bsr     puts
-        move.l  (%sp)+, %d0
-        bsr     puthex8
-        lea     crlf, %a0
-        bsr     puts
+        bsr     sd_initfail
         bra     monitor
 ci_range:
         lea     msg_range, %a0
@@ -777,7 +800,8 @@ msg_bootok:       .asciz "ok\r\n"
 msg_bootback:     .asciz "boot image returned\r\n"
 msg_installing:   .asciz "writing image... "
 msg_installed:    .asciz "installed\r\n"
-msg_bs_nocard:    .asciz "sd boot: no card\r\n"
+msg_bs_nocard:    .asciz "sd boot: card did not initialise\r\n"
+msg_bs_empty:     .asciz "sd boot: slot is empty\r\n"
 msg_bs_noread:    .asciz "sd boot: read failed\r\n"
 msg_bs_nomagic:   .asciz "sd boot: no boot header on sector 0\r\n"
 msg_bs_badhdr:    .asciz "sd boot: header rejected\r\n"
