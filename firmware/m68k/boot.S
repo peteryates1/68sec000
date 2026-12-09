@@ -54,10 +54,22 @@
 | be unreachable -- but an unexplained hang is worth more as a printed message than as silence.
         .long   SRAMTOP              | 0: initial SSP
         .long   _start               | 1: initial PC
-        .long   exc_group0           | 2: bus error
-        .long   exc_group0           | 3: address error
-        .rept   60
-        .long   exc_handler          | 4-63
+        .long   exc_v2               | 2: bus error
+        .long   exc_v3               | 3: address error
+        .long   exc_v4               | 4: illegal instruction
+        .long   exc_v5               | 5: divide by zero
+        .long   exc_v6               | 6: CHK
+        .long   exc_v7               | 7: TRAPV
+        .long   exc_v8               | 8: privilege violation
+        .long   exc_v9               | 9: trace
+        .long   exc_v10              | 10: line A emulator
+        .long   exc_v11              | 11: line F emulator
+        .long   exc_v12              | 12-15: reserved
+        .long   exc_v13
+        .long   exc_v14
+        .long   exc_v15
+        .rept   48
+        .long   exc_vother           | 16-63: uninitialised, spurious, autovector, TRAP, reserved
         .endr
 
 | ---------------------------------------------------------------------------
@@ -378,10 +390,72 @@ st_fail:
 | ---------------------------------------------------------------------------
 | Exception handlers
 | ---------------------------------------------------------------------------
+| Each vector that can actually fire gets its own stub, for one reason: the 68000 does NOT push
+| a vector number (the 68010 and later push a format word that carries one), and it has no VBR,
+| so the table is permanently at $000000. The only way to know which exception fired is to have
+| arrived by a different route. Thirty-two bytes of stubs turns "EXCEPTION" into "illegal
+| instruction" or "divide by zero", which is the difference between a guess and a diagnosis.
+exc_v2:   moveq #2, %d6
+          bra   exc_group0
+exc_v3:   moveq #3, %d6
+          bra   exc_group0
+exc_v4:   moveq #4, %d6
+          bra   exc_handler
+exc_v5:   moveq #5, %d6
+          bra   exc_handler
+exc_v6:   moveq #6, %d6
+          bra   exc_handler
+exc_v7:   moveq #7, %d6
+          bra   exc_handler
+exc_v8:   moveq #8, %d6
+          bra   exc_handler
+exc_v9:   moveq #9, %d6
+          bra   exc_handler
+exc_v10:  moveq #10, %d6
+          bra   exc_handler
+exc_v11:  moveq #11, %d6
+          bra   exc_handler
+exc_v12:  moveq #12, %d6
+          bra   exc_handler
+exc_v13:  moveq #13, %d6
+          bra   exc_handler
+exc_v14:  moveq #14, %d6
+          bra   exc_handler
+exc_v15:  moveq #15, %d6
+          bra   exc_handler
+exc_vother:
+          moveq #-1, %d6             | reported as FF: vector 16-63, identity not narrowed
+          bra   exc_handler
+
+| Print " op=XXXX": the word actually sitting in memory at the faulting PC. This is the field
+| that distinguishes a genuinely illegal instruction from a CORRUPTED INSTRUCTION FETCH -- if
+| the vector says "illegal" but the opcode printed here is a valid instruction, then the word
+| the CPU fetched is not the word in memory, and the fault is electrical rather than logical.
+|
+| Guarded, because the report must not itself fault: an odd PC would take an address error, and
+| the handler would recurse until the stack ate the machine.
+| %d1 in: the PC. Clobbers %d0 and %a0.
+show_op:
+        btst    #0, %d1
+        bne     so_done              | odd PC: dereferencing it would fault
+        cmp.l   #0x180000, %d1
+        bcc     so_done              | past the SRAM: nothing worth reading
+        lea     msg_op, %a0
+        bsr     puts
+        move.l  %d1, %a0
+        move.w  (%a0), %d0
+        bra     puthex16
+so_done:
+        rts
+
 | Three-word frame: SR at 0(%sp), PC at 2(%sp).
 exc_handler:
         lea     IOBASE, %a6          | the faulting code may have clobbered it
         lea     msg_exc, %a0
+        bsr     puts
+        move.l  %d6, %d0
+        bsr     puthex8
+        lea     msg_sr, %a0
         bsr     puts
         move.w  (%sp), %d0
         bsr     puthex16
@@ -389,6 +463,8 @@ exc_handler:
         bsr     puts
         move.l  2(%sp), %d0
         bsr     puthex32
+        move.l  2(%sp), %d1
+        bsr     show_op
         lea     crlf, %a0
         bsr     puts
         bra     monitor              | monitor resets %sp itself
@@ -397,6 +473,10 @@ exc_handler:
 exc_group0:
         lea     IOBASE, %a6
         lea     msg_bus, %a0
+        bsr     puts
+        move.l  %d6, %d0
+        bsr     puthex8
+        lea     msg_sr, %a0
         bsr     puts
         move.w  8(%sp), %d0
         bsr     puthex16
@@ -408,6 +488,8 @@ exc_group0:
         bsr     puts
         move.l  2(%sp), %d0
         bsr     puthex32
+        move.l  10(%sp), %d1
+        bsr     show_op
         lea     crlf, %a0
         bsr     puts
         bra     monitor
@@ -614,8 +696,10 @@ msg_testok:   .asciz "pass\r\n"
 msg_testbad:  .asciz "FAIL at "
 msg_wrote:    .asciz " wrote "
 msg_read:     .asciz " read "
-msg_exc:      .asciz "\r\nEXCEPTION sr="
-msg_bus:      .asciz "\r\nBUS/ADDRESS ERROR sr="
+msg_exc:      .asciz "\r\nEXCEPTION v="
+msg_bus:      .asciz "\r\nBUS/ADDRESS ERROR v="
+msg_sr:       .asciz " sr="
+msg_op:       .asciz " op="
 msg_at:       .asciz " pc="
 msg_addr:     .asciz " addr="
 msg_nostack:  .asciz "SRAM FAIL at the stack -- cannot continue\r\n"

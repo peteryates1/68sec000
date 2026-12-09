@@ -526,3 +526,97 @@ scale (`:l:4`), not `:l`. A scan that looks for `:l` rejects correct code.
 Measured result: `chello.c` compiled `-Os` is **215 bytes**, against 230 for the
 equivalent hand-written `hello.S`. GCC's 68000 code generation is not a
 compromise at this scale.
+
+## Three ways C goes wrong on a 68000, and the build-time guard
+
+Each of these was found by a failure on hardware, each is silent at compile time, and each is
+now rejected by `tools/check68000.py`, which every C image runs through. They are worth stating
+together because they share a cause: **GCC's m68k backend targets the m68k family, and the plain
+68000 is the family's awkward member.** Debian's single multilib is built for the 68020 baseline.
+
+### 1. The optimiser undoes alignment-safe loads
+
+FatFs reads multi-byte on-disk fields through byte-assembly helpers -- `ld_16` is literally
+`rv = ptr[1]; rv = rv << 8 | ptr[0];` -- precisely so that it never performs an unaligned word
+access. GCC recognises that pattern as a byte-swapped load and replaces it with a single
+big-endian word load:
+
+```
+100a1c:  cmpiw #2,%a2@(55)        <- 55 is odd; the 68000 takes an address error
+```
+
+Arithmetically identical, and legal on a 68020, which handles misaligned word access. The gate
+is **`-fexpensive-optimizations`**, so `-Os -fno-expensive-optimizations` fixes it and costs
+about 310 bytes in a 5KB object. Found at `-Os` and `-O2`; absent at `-O1` and `-O0`.
+
+### 2. libgcc's modulo helpers branch with a 68020 instruction
+
+The 68000 has no 32-bit divide, so GCC emits calls to `__udivsi3`, `__umodsi3`, `__divsi3` and
+`__modsi3`. The arithmetic in libgcc's versions is genuinely 68000-safe -- `muluw` and `divuw`
+with shift-and-subtract. The calls are not:
+
+```
+101e44:  61ff           bsr.l  __udivsi3
+```
+
+`61FF` is BSR with a 32-bit displacement, a 68020 encoding. On a 68000 it decodes as BSR with an
+8-bit displacement of -1 and branches to an **odd address**, taking an address error inside a
+routine that looks blameless. `__udivsi3` and `__mulsi3` are leaf functions and come out clean,
+which is exactly why spot-checking those two passed; `__umodsi3` and `__modsi3` call them.
+`firmware/dos/m68kdiv.c` provides all four so libgcc's are never linked.
+
+### 3. `char` is signed on m68k and unsigned on ARM
+
+Code that is portable in practice because it has only ever run on ARM can depend on that without
+anyone noticing. `-funsigned-char` is in the standard flags for this board. On the FatFs long
+filename path it moved the failure rate from 3-in-6 to 1-in-8, so it was part of a real bug
+rather than a precaution.
+
+### The guard
+
+`tools/check68000.py` scans the linked image for all four signatures: 68020-only opcodes, the
+`61ff`/`60ff` long branches, branches to odd targets, and word or long accesses at an odd
+displacement. One subtlety cost a false positive and is worth repeating: **`%a0@(0,%d1:l)` is
+legal on the 68000.** The brief-format extension word has always had a word/long bit for the
+index register; what the 68020 added was the full extension word, including the scale factor. So
+the check looks for the scale (`:l:4`), not for `:l`.
+
+## FatFs on this board, and why long filenames are off
+
+ChaN's FatFs R0.16 is vendored in `firmware/dos/lib/fatfs/`, the same version the
+atari800-spinalhdl RP2040 supervisor uses, so both projects stay on one copy. It is a good fit
+for a 68000: it is endian-neutral and alignment-safe by construction, every multi-byte field
+going through the byte-assembly accessors above, and `objdump` finds no cast of a sector buffer
+to a wider type anywhere in its 7,249 lines.
+
+The port is `firmware/dos/diskio.c`, five functions, structurally identical to the RP2040's.
+Read-only (`FF_FS_READONLY 1`), one volume, 512-byte sectors, no exFAT.
+
+**Long filenames are disabled, and that is an open bug rather than a preference.** With
+`FF_USE_LFN 1`, rebuilt cleanly, the test fails intermittently -- 3 of 6 runs -- and the symptom
+*moves when unrelated code is added*, which is the signature of an out-of-bounds access or an
+uninitialised value rather than a logic error. Observed symptoms, in the order they appeared as
+instrumentation was added: a single byte of `.text` corrupted at a fixed image offset;
+`FR_DISK_ERR` from `f_open`; `FR_NO_FILE` from `f_open`; `FR_INVALID_OBJECT` from `f_read`.
+
+What is ruled out:
+
+- **The bus and the memory.** `firmware/dos/sdstress.c` runs 60 memory passes, 200 sector reads
+  and 200 interleaved passes, checksumming its own code every time: zero errors.
+- **The loader.** The image is verified byte-for-byte in SRAM before each run.
+- **My driver and libc.** The stress test exercises both heavily with no corruption.
+- **The three compiler traps above**, all guarded.
+
+What is suggestive: `Fsid`, the static volume id that `validate()` checks, sits immediately
+after `LfnBuf` in `.bss`, which explains why corruption surfaces as `FR_INVALID_OBJECT`. The
+bounds arithmetic in `create_name` is correct, though -- `di >= FF_MAX_LFN` is tested before
+`lfn[di++]`, so the maximum index is 255 in a 256-entry buffer -- so a simple off-by-one there
+is not the answer.
+
+With `FF_USE_LFN 0` the same test passes 8 of 8. Files created with long names are still
+reachable by their 8.3 alias, which for a DOS is thematically appropriate anyway.
+
+**Next step when this is picked up:** a bus watchpoint in the FPGA. The bus-spy infrastructure
+already exists; a variant that captures a window of cycles ending at a write to a nominated
+address would name the writing instruction directly, which is the one thing software
+instrumentation cannot do from inside.

@@ -23,6 +23,7 @@
 //   sbt installDemo               push hello.bin in and write it to the SD card as the boot image
 //   sbt configFlashM68kGlue       write the module's EPCS so the FPGA configures itself at power-on
 //   sbt cDemo                     build firmware/m68k/chello.c with gcc -m68000, load it and run it
+//   sbt fatTest                   build the FatFs test with gcc, load it and run it
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -77,6 +78,7 @@ lazy val loadDemo = taskKey[Unit]("load hello.bin into SRAM over UART1 and run i
 lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and run it")
 lazy val installDemo = taskKey[Unit]("load hello.bin and install it on the SD card as the boot image")
 lazy val cDemo = taskKey[Unit]("build the C demo with gcc -m68000, load it and run it")
+lazy val fatTest = taskKey[Unit]("build the FatFs test, load it into SRAM and run it")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -306,6 +308,53 @@ cDemo := {
   log.info(s"chello.bin: ${(fw / "chello.bin").length()} bytes, clean 68000 code")
 
   loadAndRun(base, serialPort.value, fw / "chello.bin", "100000", log)
+}
+
+// The C flags for anything built for this board. Three are not style, they are load-bearing,
+// and each was established by a failure on hardware -- see docs/board-notes.md:
+//
+//   -fno-expensive-optimizations  GCC's bswap pass rewrites byte-assembly loads such as FatFs's
+//     ld_16 into a single big-endian word load. Correct arithmetic, misaligned access, and the
+//     68000 takes an address error where the 68020 would not.
+//
+//   -funsigned-char  char is SIGNED on m68k and UNSIGNED on ARM. Code that is portable in
+//     practice because it has only ever run on ARM can depend on that without anyone noticing.
+//
+//   -fno-pic  Debian's gcc defaults to PIC; these images link at an absolute address.
+//
+// -nostdlib keeps the Linux startup files and libc out, which is why firmware/dos/minilibc.c
+// exists: GCC emits calls to memcpy and memset of its own accord, so they would be needed even
+// if FatFs did not ask for them.
+val m68kCFlags = Seq("-m68000", "-Os", "-fno-expensive-optimizations", "-funsigned-char",
+                     "-ffreestanding", "-nostdlib", "-fno-builtin", "-fno-pic",
+                     "-fomit-frame-pointer")
+
+// The FatFs test: mounts the card, lists the root directory and reads a file, using the same
+// vendored ChaN FatFs the atari800-spinalhdl supervisor uses. Read-only, 8.3 names -- see
+// docs/board-notes.md for why long filenames are off.
+fatTest := {
+  val log  = streams.value.log
+  val base = (ThisBuild / baseDirectory).value
+  val dir  = base / "firmware" / "dos"
+  val pfx  = m68kPrefix.value
+  def run(cmd: Seq[String]): Unit = {
+    val rc = Process(cmd, dir) ! ProcessLogger(l => log.info(l), l => log.error(l))
+    if (rc != 0) sys.error(s"${cmd.head} failed (exit $rc) -- is gcc-m68k-linux-gnu installed?")
+  }
+  val cflags = m68kCFlags ++ Seq("-I.", "-Ilib/fatfs")
+  val units  = Seq("con", "sd_spi", "diskio", "minilibc", "m68kdiv", "fattest")
+  units.foreach(u => run(Seq(pfx + "gcc") ++ cflags ++ Seq("-Wall", "-c", s"$u.c", "-o", s"$u.o")))
+  run(Seq(pfx + "gcc") ++ cflags ++ Seq("-c", "lib/fatfs/ff.c", "-o", "ff.o"))
+  run(Seq(pfx + "as", "-m68000", "-o", "cstart.o", "cstart.S"))
+  run(Seq(pfx + "gcc", "-m68000", "-nostdlib", "-Wl,--no-warn-rwx-segments", "-T", "dos.ld",
+          "-o", "fattest.elf") ++ ("cstart.o" +: units.map(_ + ".o")) ++ Seq("ff.o", "-lgcc"))
+  run(Seq(pfx + "objcopy", "-O", "binary", "fattest.elf", "fattest.bin"))
+  // Reject 68020 instructions before they reach the board, where they surface as an exception
+  // a long way from the cause. Four checks, each of which caught a real defect.
+  run(Seq("python3", "-I", "-B", (base / "tools" / "check68000.py").getAbsolutePath,
+          pfx + "objdump", "fattest.elf"))
+  log.info(s"fattest.bin: ${(dir / "fattest.bin").length()} bytes")
+  loadAndRun(base, serialPort.value, dir / "fattest.bin", "100000", log)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

@@ -1,0 +1,296 @@
+/* microSD over the FPGA's SPI master, in SPI mode.
+ *
+ * A port of the boot ROM's firmware/m68k/sd.S, which was debugged on this hardware -- the
+ * sequence, the retry counts and the 520-byte flush are all carried over deliberately rather
+ * than rewritten from the specification. The ROM's copy stays where it is: it is the frozen
+ * bootstrap that loads this image, and it only needs to read sectors. This is the driver the
+ * operating system uses, and it can grow (multi-block reads, better retry policy) without a
+ * Quartus compile.
+ *
+ * There is no timer on this board, so every timeout is a counted loop. The counts are generous
+ * because the cost of being wrong is a hang.
+ */
+#include "board.h"
+#include "sd_spi.h"
+
+#define TYPE_NONE  0
+#define TYPE_BYTE  1   /* standard capacity: command argument is a byte offset */
+#define TYPE_BLOCK 2   /* SDHC/SDXC: command argument is a sector number */
+
+static unsigned char sd_ctl;
+static unsigned char sd_type;
+static unsigned char sd_last_r1;
+static unsigned long sd_blocks;
+
+static void ctl_write(unsigned char v)
+{
+    sd_ctl = v;
+    SPI_CTL = v;
+}
+
+/* No race in polling busy straight after the write: the FPGA raises busy at the settling point
+ * inside the write bus cycle, well before that cycle ends, and the poll cannot begin until the
+ * next one starts. */
+static unsigned char xfer(unsigned char b)
+{
+    SPI_DATA = b;
+    while (SPI_STAT & SPI_BUSY)
+        ;
+    return SPI_DATA;
+}
+
+static unsigned char rx(void)
+{
+    return xfer(0xFF);   /* MOSI must idle high while the card talks */
+}
+
+static void cs(int on)
+{
+    ctl_write((unsigned char)(on ? (sd_ctl | SPI_CS) : (sd_ctl & ~SPI_CS)));
+}
+
+static void fast(int on)
+{
+    ctl_write((unsigned char)(on ? (sd_ctl | SPI_FAST) : (sd_ctl & ~SPI_FAST)));
+}
+
+/* Only CMD0 and CMD8 need a real CRC: checking is off in SPI mode until something turns it on,
+ * and 0x01 is the universal "dummy CRC, stop bit set". */
+static unsigned char sd_cmd(unsigned char idx, unsigned long arg, unsigned char crc)
+{
+    unsigned char r;
+    int n;
+
+    rx();                /* one idle byte: cards want a clock between select and command */
+    xfer((unsigned char)(0x40 | idx));
+    xfer((unsigned char)(arg >> 24));
+    xfer((unsigned char)(arg >> 16));
+    xfer((unsigned char)(arg >> 8));
+    xfer((unsigned char)arg);
+    xfer(crc);
+
+    for (n = 0; n < 16; n++) {      /* the spec allows 8 bytes of NCR; 16 costs nothing */
+        r = rx();
+        if (!(r & 0x80)) {
+            sd_last_r1 = r;
+            return r;
+        }
+    }
+    sd_last_r1 = 0xFF;
+    return 0xFF;
+}
+
+int sd_present(void)
+{
+    return (SPI_STAT & SPI_CDPIN) ? 0 : 1;   /* active low, established by observation */
+}
+
+int sd_initialized(void)
+{
+    return sd_type != TYPE_NONE;
+}
+
+unsigned long sd_capacity_blocks(void)
+{
+    return sd_blocks;
+}
+
+/* CMD9 SEND_CSD. Only the CSD v2 layout (SDHC/SDXC) is decoded: C_SIZE is bits 69:48, and the
+ * capacity is (C_SIZE + 1) * 512KB, so (C_SIZE + 1) * 1024 sectors. v1 cards report 0, which
+ * only matters to f_mkfs and f_fdisk -- neither is compiled in. */
+static void read_capacity(void)
+{
+    unsigned char csd[16];
+    int i;
+
+    sd_blocks = 0;
+    cs(1);
+    if (sd_cmd(9, 0, 0x01) == 0) {
+        for (i = 0; i < 20000; i++) {
+            unsigned char t = rx();
+            if (t == 0xFE)
+                break;
+            if (t != 0xFF) { cs(0); return; }
+        }
+        for (i = 0; i < 16; i++)
+            csd[i] = rx();
+        rx(); rx();                      /* CRC */
+        if ((csd[0] >> 6) == 1) {        /* CSD version 2 */
+            unsigned long c_size = ((unsigned long)(csd[7] & 0x3F) << 16)
+                                 | ((unsigned long)csd[8] << 8)
+                                 | (unsigned long)csd[9];
+            sd_blocks = (c_size + 1UL) << 10;
+        }
+    }
+    cs(0);
+}
+
+int sd_init(void)
+{
+    int i, v2;
+
+    sd_type = TYPE_NONE;
+
+    /* Short-circuit on the card-detect switch: with an empty slot the alternative is a flush
+     * followed by ten CMD0 retries that can only fail, reported as R1 = FF -- indistinguishable
+     * from a card that is present but broken. */
+    if (!sd_present())
+        return 5;
+
+    ctl_write(0);                        /* CS released, 391kHz */
+
+    /* 520 bytes, not the spec's 74 clocks. A card interrupted part-way through sending a data
+     * block goes on driving MISO and ignores every command until that block has been clocked
+     * out of it; 520 covers a 512-byte block plus its token and CRC. 13ms, once. */
+    for (i = 0; i < 520; i++)
+        rx();
+
+    cs(1);
+
+    for (i = 0; i < 10; i++)
+        if (sd_cmd(0, 0, 0x95) == 0x01)  /* GO_IDLE_STATE, real CRC still mandatory */
+            break;
+    if (i == 10) { cs(0); return 1; }
+
+    /* CMD8 tells v1 from v2, which decides whether ACMD41 may carry the HCS bit. A v2 card
+     * echoes the check pattern; a v1 card rejects the command as illegal. */
+    {
+        unsigned char r1 = sd_cmd(8, 0x000001AAUL, 0x87);
+        unsigned char echo = 0;
+        for (i = 0; i < 4; i++)
+            echo = rx();                 /* the trailer is four bytes either way */
+        if (r1 & 0x04) {
+            v2 = 0;
+        } else if (echo == 0xAA) {
+            v2 = 1;
+        } else {
+            cs(0);
+            return 4;
+        }
+    }
+
+    /* A card is allowed up to a second to leave idle. One round is CMD55 + CMD41 at 391kHz. */
+    for (i = 0; i < 20000; i++) {
+        sd_cmd(55, 0, 0x01);
+        if (sd_cmd(41, v2 ? 0x40000000UL : 0UL, 0x01) == 0)
+            break;
+    }
+    if (i == 20000) { cs(0); return 2; }
+
+    /* CMD58 READ_OCR: the CCS bit (OCR bit 30) decides block versus byte addressing. Getting it
+     * wrong reads the right data from the wrong place, which is worse than failing. */
+    if (sd_cmd(58, 0, 0x01) != 0) { cs(0); return 3; }
+    {
+        unsigned char ocr = rx();
+        rx(); rx(); rx();
+        if (ocr & 0x40) {
+            sd_type = TYPE_BLOCK;
+        } else {
+            sd_type = TYPE_BYTE;
+            sd_cmd(16, 512, 0x01);       /* byte addressed: nail the block length to 512 */
+        }
+    }
+
+    cs(0);
+    fast(1);
+    read_capacity();
+    return 0;
+}
+
+static unsigned long arg_for(unsigned long lba)
+{
+    return (sd_type == TYPE_BLOCK) ? lba : (lba << 9);
+}
+
+/* Failure reporting, kept in the driver rather than inferred by the caller. FatFs collapses
+ * everything disk_read can say into FR_DISK_ERR, which tells you nothing about which sector or
+ * which stage of the transfer went wrong -- and "intermittent" is exactly the case where that
+ * matters. */
+static void read_fail(unsigned long lba, int stage, unsigned char tok)
+{
+    con_puts("[sd read fail lba=");
+    con_puthex32(lba);
+    con_puts(" stage=");
+    con_putdec((unsigned long)stage);
+    con_puts(" r1=");
+    con_puthex8(sd_last_r1);
+    con_puts(" tok=");
+    con_puthex8(tok);
+    con_puts("]\n");
+}
+
+int sd_read_block(unsigned long lba, unsigned char *buf)
+{
+    int i;
+    int stage = 0;
+    unsigned char tok = 0;
+
+    if (sd_type == TYPE_NONE)
+        return 2;
+    cs(1);
+    if (sd_cmd(17, arg_for(lba), 0x01) != 0) {
+        stage = 1;                       /* the card rejected or ignored CMD17 */
+        goto fail;
+    }
+
+    /* The card sends FF until ready, then either the data token FE or an error token (top four
+     * bits zero). Telling them apart is the difference between a clean failure and 512 bytes of
+     * garbage. */
+    for (i = 0; i < 20000; i++) {
+        tok = rx();
+        if (tok == 0xFE)
+            goto data;
+        if (tok != 0xFF) {
+            stage = 2;                   /* an error token: the card says why in its low bits */
+            goto fail;
+        }
+    }
+    stage = 3;                           /* the card never produced a token at all */
+    goto fail;
+
+data:
+    for (i = 0; i < 512; i++)
+        buf[i] = rx();
+    rx(); rx();                          /* CRC, discarded: off in SPI mode */
+    cs(0);
+    return 0;
+
+fail:
+    cs(0);
+    rx(); rx();                          /* clocks with CS high, so a stuck card lets go */
+    read_fail(lba, stage, tok);
+    return 1;
+}
+
+int sd_write_block(unsigned long lba, const unsigned char *buf)
+{
+    int i;
+    unsigned long n;
+
+    if (sd_type == TYPE_NONE)
+        return 2;
+    cs(1);
+    if (sd_cmd(24, arg_for(lba), 0x01) != 0)
+        goto fail;
+    rx();
+    xfer(0xFE);
+    for (i = 0; i < 512; i++)
+        xfer(buf[i]);
+    rx(); rx();                          /* dummy CRC */
+    if ((rx() & 0x1F) != 0x05)           /* data response: xxx0sss1, 010 = accepted */
+        goto fail;
+    /* The card now holds MISO low while it programs flash, for up to 250ms. */
+    for (n = 0; n < 200000UL; n++)
+        if (rx())
+            goto done;
+    goto fail;
+
+done:
+    cs(0);
+    return 0;
+
+fail:
+    cs(0);
+    rx(); rx();
+    return 1;
+}

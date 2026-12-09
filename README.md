@@ -370,6 +370,32 @@ FPGA output too and therefore static -- a 68000 with no clock edges cannot
 execute anything -- and the SRAM's `/CE` floats high, so nothing is driving the
 bus either. The instant the FPGA takes over, its POR counter starts from zero.
 
+## C on this board, and FatFs
+
+`gcc-m68k-linux-gnu` compiles freestanding code for this CPU properly: `-m68000` is a real
+target, and the C demo is **215 bytes against 230 for the equivalent hand-written assembly**.
+Three flags are load-bearing rather than stylistic -- `-fno-expensive-optimizations`,
+`-funsigned-char` and `-fno-pic` -- and `tools/check68000.py` rejects any image containing an
+instruction this CPU cannot execute. All four of its checks caught a real defect during
+bring-up; see `docs/board-notes.md`, which is the part most worth reading before writing C here.
+
+ChaN's **FatFs R0.16** is vendored in `firmware/dos/lib/fatfs/`, the same version the
+atari800-spinalhdl RP2040 supervisor uses. The port is `firmware/dos/diskio.c` -- five functions
+over the SPI driver. `sbt fatTest` builds it, loads it over the UART and runs it:
+
+```
+FatFs on the 68SEC000
+mounted: FAT type 3, cluster 16384 bytes, card 29818 MB
+root directory:
+        TEST.TXT  10 bytes
+reading /test.txt:
+Test file
+returned
+```
+
+7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are **disabled
+because of an open bug**, characterised in `docs/board-notes.md`.
+
 ## Tasks
 
 | task | does |
