@@ -398,3 +398,24 @@ card has initialised reliably every time since. So `R1 = FF` on this board means
 "the card needs a power cycle at the module", and it is worth trying that before
 suspecting the wiring -- the JTAG and serial paths both stay up across it, which
 is exactly what makes it an easy thing to overlook.
+
+## "JTAG chain broken" plus a silent UART means the module is off
+
+Worth writing down because it sent us looking at the configuration flash when
+nothing was wrong with it. With the CoreEP4CE6 switched off:
+
+- `jtagconfig` still lists the USB-Blaster -- the cable is bus-powered from the
+  host -- but reports `Unable to read device chain - JTAG chain broken`, and
+  `quartus_pgm` fails with `Can't scan JTAG chain. Error code 87`.
+- The serial side is silent. An unconfigured or unpowered FPGA leaves `txd`
+  floating, which the weak pull-up holds at the idle level, so it looks exactly
+  like a board that is running and has nothing to say.
+
+So the two symptoms together are diagnostic, and neither is on its own. The
+tell-tale that distinguishes "module off" from "design broken" is the cable
+being visible while the chain is not.
+
+One useful side effect: `/dev/ttyUSB0`'s timestamp changes on every module power
+cycle, because the bridge re-enumerates. A fresh timestamp is therefore reliable
+evidence that the board really did lose power, which is otherwise hard to
+confirm remotely.

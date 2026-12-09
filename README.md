@@ -25,8 +25,13 @@ itself the responder -- boot ROM and UART reads.
 
 ## Status
 
-Working. The MC68SEC000 boots from the FPGA's M9K boot ROM into a monitor over
-UART1, and the full 512KB of SRAM passes an address-as-data test:
+**Standalone.** Power on with nothing attached but power and the board
+configures its FPGA from the module's EPCS16, boots the 68000 into the ROM
+monitor, tests its SRAM, then loads and runs an application off the microSD
+card. No USB-Blaster and no host involved.
+
+The MC68SEC000 boots from the FPGA's M9K boot ROM into a monitor over UART1, and
+the full 512KB of SRAM passes an address-as-data test:
 
 ```
 68SEC000 MONITOR
@@ -245,6 +250,32 @@ The task leaves the FPGA holding the SFL rather than the glue, so a **power
 cycle at the CoreEP4CE6** is required to run what was just written. That is also
 what makes the result unambiguous: a power cycle clears SRAM configuration, so
 anything running afterwards came out of the EPCS.
+
+**Confirmed.** After the power cycle, with no `.sof` programmed since the Serial
+Flash Loader, the monitor answers and the application is already in SRAM:
+
+```
+> M 100000
+100000: 48 E7 FF FE 4D F9 00 F0 00 00 41 FA 00 AF 61 00  H...M.....A...a.
+```
+
+That is `hello.bin`'s prologue -- `movem.l %d0-%fp,-(%sp)` then `lea
+$F00000,%a6` -- sitting where the SRAM test had left `00 10 00 00`. Since the
+test runs *before* the SD boot, the image can only have been read off the card,
+by a bitstream that can only have come out of the EPCS. Replaying the boot path
+through `_start` shows the whole chain:
+
+```
+68SEC000 MONITOR
+  ROM, decode, /DTACK and UART1 all working; no stack used yet.
+stack memory ok
+sram test (address-as-data, 512K)... pass
+booting from sd... ok
+hello from SRAM, running at 100000
+sum 1..100 = 13BA
+boot image returned
+>
+```
 
 Power-on is safe here, which is not obvious. During configuration every user I/O
 is tri-stated with a weak pull-up, so `/RESET` and `/HALT` float high and the
