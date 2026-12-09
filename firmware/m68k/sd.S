@@ -660,17 +660,45 @@ ci_entry_done:
         bsr     sdinit
         tst.b   %d0
         bne     ci_nocard
-        move.l  IADDR, %d6
-        move.l  ILEN, %d5
-        move.l  IENTRY, %d3
 
-        | Build the header. Zeroed first, so the reserved bytes are genuinely zero rather than
-        | whatever the last sector read left behind -- a future version may give them meaning.
+        | Read sector 0 and patch only the header into it, rather than building a fresh sector.
+        | This is what makes the card dual-use with a filesystem. On a card formatted to the SD
+        | specification, sector 0 is an MBR, and an MBR has exactly two regions anything cares
+        | about: the partition table at offset 446 and the $55AA signature at 510. Bytes 0-445
+        | are x86 boot code, which nothing on this board will ever execute -- so the boot header
+        | and a partition table coexist, and a PC can still mount the card's filesystem.
+        |
+        | The image itself needs no special placement, because the first partition on such a card
+        | starts well into the device (8192 on the card this was developed against) and sectors
+        | 1 onwards are an untouched gap. 8191 spare sectors is 4MB, eight times the whole SRAM,
+        | so an image cannot outgrow it.
+        |
+        | A sector 0 that cannot be read -- a genuinely raw card that has never been formatted --
+        | falls back to starting from zeros.
+        lea     SDBUF, %a1
+        moveq   #0, %d4
+        bsr     sdread
+        tst.b   %d0
+        beq     ci_got0
         lea     SDBUF, %a1
         move.w  #511, %d7
 ci_zero:
         clr.b   (%a1)+
         dbra    %d7, ci_zero
+ci_got0:
+        | Clear the header area only, so stale fields from an earlier install cannot survive
+        | into this one, and leave every other byte of the sector exactly as it was.
+        lea     SDBUF, %a1
+        moveq   #HDRSIZE-1, %d7
+ci_zhdr:
+        clr.b   (%a1)+
+        dbra    %d7, ci_zhdr
+
+        | sdread clobbered these, which is why they were parked in memory.
+        move.l  IADDR, %d6
+        move.l  ILEN, %d5
+        move.l  IENTRY, %d3
+
         move.l  #BOOTMAGIC, SDBUF
         move.l  %d6, SDBUF+HDRLOAD
         move.l  %d5, SDBUF+HDRLEN

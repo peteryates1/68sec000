@@ -419,3 +419,52 @@ One useful side effect: `/dev/ttyUSB0`'s timestamp changes on every module power
 cycle, because the bridge re-enumerates. A fresh timestamp is therefore reliable
 evidence that the board really did lose power, which is otherwise hard to
 confirm remotely.
+
+## Rebuilding the card's partition table from the board
+
+Early versions of `cmd_i` zeroed the whole of sector 0, which destroyed the
+MBR -- the FAT32 volume itself was untouched, but with no partition table
+nothing would mount it. Worth recording how it was put back, because it needed
+no host tooling at all and the same recipe applies to any card whose table is
+lost.
+
+Everything needed is in the volume's own BPB, which was still readable at LBA
+8192:
+
+```
+> R 2000 102000
+> M 102000
+102000: EB 58 90 4D 53 44 4F 53 35 2E 30 00 02 20 20 00  .X.MSDOS5.0..  .
+> M 102010
+102010: 02 00 00 00 00 F8 00 00 3F 00 FF 00 00 00 00 00  ........?.......
+> M 102020
+102020: 00 B0 A3 03 38 3A 00 00 00 00 00 00 02 00 00 00  ....8:..........
+```
+
+That gives 512 bytes/sector, 63 sectors/track and 255 heads (offsets 24 and 26),
+and `totSec32` = `0x03A3B000` = 61,026,304 sectors at offset 32. Finding the VBR
+at 8192 gives the partition's start. So the entry is:
+
+```
+00           not the active partition
+82 03 00     CHS start for LBA 8192 at 255 heads / 63 sectors:
+             head 130, sector 3, cylinder 0
+0C           type: FAT32 with LBA addressing
+FE FF FF     CHS end, maxed out -- the volume is far beyond CHS range
+00 20 00 00  LBA start 8192
+00 B0 A3 03  61,026,304 sectors, straight out of totSec32
+```
+
+and it goes in with three monitor commands, read-modify-write so the boot
+header in the same sector survives:
+
+```
+R 0 100000
+D 1001BE 00 82 03 00 0C FE FF FF 00 20 00 00 00 B0 A3 03
+D 1001FE 55 AA
+W 0 100000
+```
+
+The CHS fields are vestigial for a type-`0C` partition -- Linux and Windows both
+address it by LBA -- but some tools still complain if they are absurd, so they
+are computed properly rather than zeroed.

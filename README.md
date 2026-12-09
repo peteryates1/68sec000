@@ -126,6 +126,45 @@ kilobytes of fiddly assembly, it is the hardest thing here to debug, and raw
 sectors plus a header are enough to boot. If dropping a file on the card from a
 PC ever matters, that is a job for loaded code.
 
+#### It coexists with a filesystem
+
+Sector 0 sounds like it must clash with FAT, and the clash is narrower than it
+looks. On a card formatted to the SD specification, sector 0 is an **MBR**, and
+an MBR has exactly two regions anything cares about: the partition table at
+offset 446 and the `$55AA` signature at 510. Bytes 0-445 are x86 boot code,
+which nothing on this board will ever execute. So the boot header and a
+partition table live in the same sector without touching, and `cmd_i`
+read-modify-writes sector 0 to keep it that way -- it clears the header area
+only and leaves every other byte exactly as it was.
+
+The image needs no special placement either, because of where the first
+partition starts. The card this was developed against looks like:
+
+| sectors | contents |
+|---|---|
+| 0 | MBR -- boot header in the unused code area, partition table intact |
+| 1 - 8191 | gap, ~4MB, where the boot image lives |
+| 8192 - 61,034,495 | FAT32 volume, 31.25GB |
+
+8191 spare sectors is eight times the entire SRAM, so an image cannot outgrow
+the gap. Verified by installing an image and re-reading all three regions:
+
+```
+> R 0 101000
+> M 101000
+101000: 36 38 53 42 00 10 00 00 00 00 00 E6 00 10 00 00  68SB............
+> M 1011BE
+1011BE: 00 82 03 00 0C FE FF FF 00 20 00 00 00 B0 A3 03  ......... ......
+> M 1011F0
+1011F0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55 AA  ..............U.
+```
+
+Two caveats worth knowing. A card formatted as a "superfloppy" -- a FAT volume
+boot record at sector 0 with no partition table at all, which some cameras
+produce -- has its BPB at offsets 11-35 and would be destroyed, and there is no
+gap to put an image in either. And anything that *repairs* an MBR's boot code
+will take the header with it; reinstalling with `I` is the fix.
+
 Boot header, in sector 0, with the image following from sector 1:
 
 | offset | field |
