@@ -22,6 +22,7 @@
 //   sbt "loadImage <file> [addr]" push any raw binary into SRAM and run it
 //   sbt installDemo               push hello.bin in and write it to the SD card as the boot image
 //   sbt configFlashM68kGlue       write the module's EPCS so the FPGA configures itself at power-on
+//   sbt cDemo                     build firmware/m68k/chello.c with gcc -m68000, load it and run it
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -75,6 +76,7 @@ lazy val demoImage = taskKey[File]("assemble firmware/m68k/hello.S into hello.bi
 lazy val loadDemo = taskKey[Unit]("load hello.bin into SRAM over UART1 and run it")
 lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and run it")
 lazy val installDemo = taskKey[Unit]("load hello.bin and install it on the SD card as the boot image")
+lazy val cDemo = taskKey[Unit]("build the C demo with gcc -m68000, load it and run it")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -255,6 +257,55 @@ installDemo := {
   val base = (ThisBuild / baseDirectory).value
   loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log,
              extra = Seq("--install"))
+}
+
+// Proof that C is usable on this board, and the seed of anything larger written in it.
+//
+// The flags are the interesting part. -m68000 is a real target in GCC (-mcpu=68000), not an
+// approximation, and it knows the 68000 has no 32-bit multiply or divide -- it emits calls to
+// __mulsi3 / __udivsi3 instead. Those live in libgcc, and although Debian's m68k multilib is
+// built for the 68020 baseline, the arithmetic helpers are hand-written assembly using muluw and
+// divuw and are therefore 68000-safe. -nostdlib keeps the Linux startup files and libc out;
+// -fno-pic matters because Debian's gcc defaults to PIC and this links at an absolute address.
+//
+// cstart.S is linked FIRST and deliberately: both the serial loader and the SD boot jump to the
+// load address, so something executable has to be at offset 0.
+//
+// The 68020-only opcode scan afterwards is not decoration. Nothing in the build would otherwise
+// stop a future libgcc routine, or an unnoticed flag change, from slipping in an instruction
+// this CPU does not have -- and the failure mode on hardware is an illegal-instruction
+// exception a long way from the cause. Note that a long index register, `%a0@(0,%d1:l)`, is
+// legal on the 68000; it is the SCALE factor (`:l:4`) that is not, which is why the pattern
+// looks for the scale rather than for `:l`.
+cDemo := {
+  val log  = streams.value.log
+  val base = (ThisBuild / baseDirectory).value
+  val fw   = base / "firmware" / "m68k"
+  val pfx  = m68kPrefix.value
+  def run(cmd: Seq[String]): Unit = {
+    log.info(cmd.mkString(" "))
+    val rc = Process(cmd, fw) ! ProcessLogger(l => log.info(l), l => log.error(l))
+    if (rc != 0) sys.error(s"${cmd.head} failed (exit $rc) -- is gcc-m68k-linux-gnu installed?")
+  }
+  run(Seq(pfx + "gcc", "-m68000", "-Os", "-ffreestanding", "-nostdlib", "-fno-builtin",
+          "-fno-pic", "-fomit-frame-pointer", "-Wall", "-Wextra", "-c", "chello.c",
+          "-o", "chello.o"))
+  run(Seq(pfx + "as", "-m68000", "-o", "cstart.o", "cstart.S"))
+  run(Seq(pfx + "ld", "-T", "ram.ld", "-o", "chello.elf", "cstart.o", "chello.o"))
+  run(Seq(pfx + "objcopy", "-O", "binary", "chello.elf", "chello.bin"))
+
+  // Process(.., fw) rather than a bare Seq: sbt runs tasks from the build root, so a relative
+  // path here looks for the ELF in the wrong directory and the task dies with a bare exit 1.
+  val bad = Process(Seq(pfx + "objdump", "-d", "--no-show-raw-insn", "chello.elf"), fw).!!
+    .linesIterator.filter(l => Seq(":w:2", ":w:4", ":w:8", ":l:2", ":l:4", ":l:8",
+                                   "mulsl ", "mulul ", "divsl ", "divul ", "bfextu", "bfexts",
+                                   "bfins", "extbl", "linkl", "rtd ", "pack ", "unpk ",
+                                   "moves ", "cas ", "cmp2", "chk2").exists(l.contains)).toList
+  if (bad.nonEmpty)
+    sys.error(("the image uses instructions the 68000 does not have:" +: bad).mkString("\n"))
+  log.info(s"chello.bin: ${(fw / "chello.bin").length()} bytes, clean 68000 code")
+
+  loadAndRun(base, serialPort.value, fw / "chello.bin", "100000", log)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

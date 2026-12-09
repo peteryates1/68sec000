@@ -493,3 +493,36 @@ This was found by accident, when the card had been left sticking out of the
 socket far enough not to make contact. Worth knowing as a symptom in its own
 right: a card that is *nearly* in reads as an empty slot rather than as a
 failure.
+
+## C is usable on this board, with one trap worth knowing
+
+`gcc-m68k-linux-gnu` (Debian 14.2) compiles freestanding code for this CPU
+properly. `-m68000` is a real target (`-mcpu=68000`), not an approximation: it
+knows the 68000 has no 32-bit multiply or divide and emits calls to `__mulsi3`
+and `__udivsi3` rather than `muls.l` / `divu.l`.
+
+**The trap:** `m68k-linux-gnu-gcc -print-multi-lib` reports a single multilib
+(`.;`), because Debian's m68k port baseline is the 68020. So there is exactly
+one libgcc, and it is not built for the 68000. In practice that turns out to be
+safe, but by luck rather than by design, and it was checked rather than assumed:
+
+- `__mulsi3`, `__udivsi3`, `__divsi3`, `__modsi3`, `__umodsi3` are **hand-written
+  assembly** (`lb1sf68.S`) using `muluw` and `divuw` -- 16x16 multiply and 32/16
+  divide, both 68000 instructions -- with shift-and-subtract for the wide cases.
+  68000-safe regardless of the multilib's default CPU.
+- The compiled-C helpers that were spot-checked (`__ashldi3`, `__lshrdi3`, the
+  64-bit shifts) also came out free of 68020 instructions.
+
+Since that is luck, `cDemo` scans the linked image for 68020-only opcodes and
+fails the build if it finds any. The alternative is an illegal-instruction
+exception on hardware a long way from its cause.
+
+One subtlety in writing that scan: **`%a0@(0,%d1:l)` is legal on the 68000.**
+The brief-format extension word has always had a word/long bit for the index
+register; what the 68020 added was the *full* extension word -- base
+displacement, memory indirect, and the scale factor. So the thing to flag is the
+scale (`:l:4`), not `:l`. A scan that looks for `:l` rejects correct code.
+
+Measured result: `chello.c` compiled `-Os` is **215 bytes**, against 230 for the
+equivalent hand-written `hello.S`. GCC's 68000 code generation is not a
+compromise at this scale.
