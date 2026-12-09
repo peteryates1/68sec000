@@ -33,6 +33,12 @@
         .equ    LINEBUF,  VARS
         .equ    LINELEN,  128
 
+| Receive timeout for the loader, in iterations of getcto's poll loop. That loop is about 46 CPU
+| clocks, so 0x100000 is roughly 7.7 seconds at 6.25MHz. One constant covers both jobs it has to
+| do: give a person time to start the host tool after typing L, and stop a stalled transfer from
+| wedging the board forever. There is no timer in this design, which is why it is counted.
+        .equ    TIMEOUT,  0x100000
+
         .text
         .globl  _start
 
@@ -116,6 +122,8 @@ monitor:
         beq     cmd_d
         cmp.b   #'G', %d3
         beq     cmd_g
+        cmp.b   #'L', %d3
+        beq     cmd_l
         cmp.b   #'T', %d3
         beq     cmd_t
 cmd_err:
@@ -201,6 +209,101 @@ cmd_g:
         move.l  %d0, %a2
         jsr     (%a2)
         lea     msg_back, %a0
+        bsr     puts
+        bra     monitor
+
+| ---------------------------------------------------------------------------
+| L <addr> <len> -- load a raw image over the UART, so code can be run without a Quartus
+| compile. The stream is <len> raw bytes followed by a 32-bit big-endian checksum; nothing is
+| echoed and nothing is framed. Host side: tools/m68kload.py.
+|
+| Both parameters are on the command line and validated BEFORE the board says READY, which is
+| the point of putting them there rather than in the stream. By the time the first raw byte is
+| accepted the destination range is known good and the stream is bounded, so a mistyped command
+| cannot be mistaken for data and a wrong length cannot be used to scribble over the monitor's
+| own variables. READY is also the last thing printed before the receive loop, so a host that
+| waits for it cannot arrive early.
+|
+| Timing, which is what makes this lossless at full line rate: 115200 baud is a byte every 87us,
+| which is 543 clocks at 6.25MHz. The loop below costs about 150, including the bsr/rts. The
+| margin matters because the UART has exactly one byte of buffering and no overrun flag, so a
+| byte that arrives before the previous one is read is lost silently -- the checksum would catch
+| it, but nothing else would.
+|
+| The checksum is a rotate-then-add rather than a plain sum: `rol.l #1` costs 10 clocks and makes
+| the result order-dependent, so a pair of transposed or duplicated bytes is caught too.
+cmd_l:
+        bsr     skipspace
+        bsr     parsehex
+        tst.w   %d1
+        beq     cmd_err
+        move.l  %d0, %d6             | destination
+        bsr     skipspace
+        bsr     parsehex
+        tst.w   %d1
+        beq     cmd_err
+        move.l  %d0, %d5             | length
+        tst.l   %d5
+        beq     cmd_err
+        cmp.l   #SRAMBASE, %d6
+        bcs     l_range              | below the SRAM
+        move.l  %d6, %d0
+        add.l   %d5, %d0
+        cmp.l   #TESTEND, %d0
+        bhi     l_range              | would run into the variables or the stack
+        move.l  %d6, %a2
+        lea     msg_ready, %a0
+        bsr     puts
+        moveq   #0, %d4              | running checksum
+l_loop:
+        bsr     getcto
+        tst.w   %d1
+        bne     l_timeout
+        move.b  %d0, (%a2)+
+        rol.l   #1, %d4
+        add.l   %d0, %d4
+        subq.l  #1, %d5
+        bne     l_loop
+        bsr     get32                | the host's checksum
+        tst.w   %d1
+        bne     l_timeout
+        lea     msg_loaded, %a0
+        bsr     puts
+        move.l  %a2, %d0
+        sub.l   %d6, %d0
+        bsr     puthex32
+        lea     msg_bytesat, %a0
+        bsr     puts
+        move.l  %d6, %d0
+        bsr     puthex24
+        lea     msg_dots, %a0
+        bsr     puts
+        move.l  %a2, %d0
+        subq.l  #1, %d0
+        bsr     puthex24
+        lea     msg_sum, %a0
+        bsr     puts
+        move.l  %d4, %d0
+        bsr     puthex32
+        cmp.l   %d3, %d4
+        bne     l_sumbad
+        lea     msg_sumok, %a0
+        bsr     puts
+        bra     monitor
+l_sumbad:
+        lea     msg_sumbad, %a0
+        bsr     puts
+        move.l  %d3, %d0
+        bsr     puthex32
+        lea     crlf, %a0
+        bsr     puts
+        bra     monitor
+l_timeout:
+        lea     msg_tmo, %a0
+        bsr     puts
+        bra     monitor
+l_range:
+        lea     msg_range, %a0
         bsr     puts
         bra     monitor
 
@@ -296,6 +399,41 @@ getc:
         btst    #RXRDY, USTAT(%a6)
         beq     getc
         move.b  UDATA(%a6), %d0
+        rts
+
+| getc with a timeout, for the loader: %d0 = the byte (zero-extended, so it can be added to a
+| checksum directly), %d1 = 0 if a byte arrived and 1 if it gave up. %d7 is the countdown and is
+| reloaded per call -- 12 clocks, which the margin above absorbs. Nothing else in the monitor
+| uses %d7.
+getcto:
+        move.l  #TIMEOUT, %d7
+gt_loop:
+        btst    #RXRDY, USTAT(%a6)
+        bne     gt_got
+        subq.l  #1, %d7
+        bne     gt_loop
+        moveq   #1, %d1
+        rts
+gt_got:
+        moveq   #0, %d0
+        move.b  UDATA(%a6), %d0
+        moveq   #0, %d1
+        rts
+
+| Four bytes, big-endian, into %d3. %d1 != 0 if it timed out partway, in which case %d3 holds
+| however much arrived -- the caller reports the timeout and does not look.
+get32:
+        moveq   #0, %d3
+        moveq   #4, %d2
+g32_loop:
+        bsr     getcto
+        tst.w   %d1
+        bne     g32_done
+        lsl.l   #8, %d3
+        or.b    %d0, %d3
+        subq.w  #1, %d2
+        bne     g32_loop
+g32_done:
         rts
 
 puts:
@@ -454,6 +592,15 @@ msg_bus:      .asciz "\r\nBUS/ADDRESS ERROR sr="
 msg_at:       .asciz " pc="
 msg_addr:     .asciz " addr="
 msg_nostack:  .asciz "SRAM FAIL at the stack -- cannot continue\r\n"
+msg_ready:    .asciz "READY\r\n"
+msg_loaded:   .asciz "loaded "
+msg_bytesat:  .asciz " bytes at "
+msg_dots:     .asciz ".."
+msg_sum:      .asciz " sum "
+msg_sumok:    .asciz " ok\r\n"
+msg_sumbad:   .asciz " MISMATCH -- host said "
+msg_tmo:      .asciz "\r\ntimeout, transfer abandoned\r\n"
+msg_range:    .asciz "range: the image must fit inside 100000..17F000\r\n"
 
 banner:
         .ascii  "\r\n"
@@ -465,6 +612,7 @@ msg_help:
         .ascii  "  M <addr>            dump 16 bytes\r\n"
         .ascii  "  D <addr> <bb> ...   deposit bytes\r\n"
         .ascii  "  G <addr>            call it (rts returns here)\r\n"
+        .ascii  "  L <addr> <len>      load a raw image (tools/m68kload.py)\r\n"
         .ascii  "  T                   rerun the sram test\r\n"
         .ascii  "  ?                   this\r\n"
         .byte   0

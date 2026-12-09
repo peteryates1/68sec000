@@ -17,6 +17,9 @@
 //   sbt busSpy                    load it and decode the bus trace it reports
 //   sbt fitM68kProbe              compile the bring-up bitstream
 //   sbt programM68kProbe          load it over JTAG
+//   sbt demoImage                 assemble firmware/m68k/hello.S -> hello.bin
+//   sbt loadDemo                  push hello.bin into SRAM over UART1 and run it
+//   sbt "loadImage <file> [addr]" push any raw binary into SRAM and run it
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -59,6 +62,9 @@ lazy val m68kPrefix = settingKey[String]("GNU binutils program prefix for m68k")
 ThisBuild / m68kPrefix := sys.props.getOrElse("m68kPrefix", "m68k-linux-gnu-")
 
 lazy val bootRom = taskKey[File]("assemble firmware/m68k/boot.S into boot.bin")
+lazy val demoImage = taskKey[File]("assemble firmware/m68k/hello.S into hello.bin")
+lazy val loadDemo = taskKey[Unit]("load hello.bin into SRAM over UART1 and run it")
+lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and run it")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -109,20 +115,17 @@ def programImage(bin: File, boardDir: File, image: String, cable: String, log: L
                          s"jtagconfig should list the device")
 }
 
-// The boot ROM is a *generation-time* input: Cyclone IV initialises M9K from the programming
-// file, so the firmware has to exist before the Verilog is written. Expressing that as a task
-// dependency makes the wrong order impossible rather than merely documented.
-bootRom := {
-  val log  = streams.value.log
-  val fw   = (ThisBuild / baseDirectory).value / "firmware" / "m68k"
-  val pfx  = m68kPrefix.value
-  val src  = fw / "boot.S"
-  val ld   = fw / "m68k.ld"
-  val obj  = fw / "boot.o"
-  val elf  = fw / "boot.elf"
-  val bin  = fw / "boot.bin"
+// as -> ld -> objcopy, staleness-checked. Shared by the boot ROM and by anything built to be
+// pushed in over the serial loader, which differ only in their linker script: m68k.ld links at
+// absolute zero for the FPGA's M9K, ram.ld at $100000 for the SRAM.
+def assembleM68k(fw: File, pfx: String, stem: String, ldName: String, log: Logger): File = {
+  val src = fw / s"$stem.S"
+  val ld  = fw / ldName
+  val obj = fw / s"$stem.o"
+  val elf = fw / s"$stem.elf"
+  val bin = fw / s"$stem.bin"
   val stale = !bin.exists() || Seq(src, ld).exists(_.lastModified() > bin.lastModified())
-  if (!stale) { log.debug("boot.bin up to date"); bin }
+  if (!stale) { log.debug(s"$stem.bin up to date"); bin }
   else {
     def run(cmd: Seq[String]): Unit = {
       log.info(cmd.mkString(" "))
@@ -133,9 +136,43 @@ bootRom := {
     run(Seq(pfx + "as", "-m68000", "-o", obj.getAbsolutePath, src.getAbsolutePath))
     run(Seq(pfx + "ld", "-T", ld.getAbsolutePath, "-o", elf.getAbsolutePath, obj.getAbsolutePath))
     run(Seq(pfx + "objcopy", "-O", "binary", elf.getAbsolutePath, bin.getAbsolutePath))
-    log.info(s"boot.bin: ${bin.length()} bytes")
+    log.info(s"$stem.bin: ${bin.length()} bytes")
     bin
   }
+}
+
+// The boot ROM is a *generation-time* input: Cyclone IV initialises M9K from the programming
+// file, so the firmware has to exist before the Verilog is written. Expressing that as a task
+// dependency makes the wrong order impossible rather than merely documented.
+bootRom := assembleM68k((ThisBuild / baseDirectory).value / "firmware" / "m68k",
+                        m68kPrefix.value, "boot", "m68k.ld", streams.value.log)
+
+demoImage := assembleM68k((ThisBuild / baseDirectory).value / "firmware" / "m68k",
+                          m68kPrefix.value, "hello", "ram.ld", streams.value.log)
+
+// The point of the serial loader: this path involves no Quartus compile at all. Changing an
+// image and seeing it run is two seconds, against two minutes to rebake the M9K.
+def loadAndRun(base: File, port: String, image: File, addr: String, log: Logger): Unit = {
+  if (!image.exists()) sys.error(s"$image does not exist")
+  val cmd = Seq("python3", "-I", "-B", (base / "tools" / "m68kload.py").getAbsolutePath,
+                "--port", port, "--addr", addr, "--run", image.getAbsolutePath)
+  log.info(cmd.mkString(" "))
+  val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"m68kload.py failed (exit $rc)")
+}
+
+loadDemo := {
+  val base = (ThisBuild / baseDirectory).value
+  loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log)
+}
+
+// sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"
+loadImage := {
+  val args = sbt.complete.DefaultParsers.spaceDelimited("<image> [<hex addr>]").parsed
+  if (args.isEmpty) sys.error("usage: loadImage <image.bin> [<hex load address>]")
+  val base = (ThisBuild / baseDirectory).value
+  loadAndRun(base, serialPort.value, file(args.head).getAbsoluteFile,
+             args.lift(1).getOrElse("100000"), streams.value.log)
 }
 
 generateM68kGlue := Def.taskDyn {
