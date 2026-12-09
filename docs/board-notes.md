@@ -384,4 +384,17 @@ reconfiguring the FPGA -- because the card's own power never went away.
 paths in `sdread`/`sdwrite` also clock two bytes after releasing CS so a card
 mid-transfer lets go instead of poisoning the next command.
 
-Neither helps against `FF`, which is why the two are documented separately.
+Neither helps against `FF`. The card that produced it had to have its own
+**power** removed, and the thing to know is where that power comes from:
+
+> Power for the whole board comes from the **CoreEP4CE6 module**, not from
+> either USB-C connector. The UART bridges are powered from their own VBUS, so
+> `/dev/ttyUSB0` stays up and the board looks alive while the card's 3.3V has
+> never been interrupted.
+
+Reconfiguring the FPGA over JTAG therefore does **not** reset the card, and
+neither does unplugging the UART. Switching the module off and on did, and the
+card has initialised reliably every time since. So `R1 = FF` on this board means
+"the card needs a power cycle at the module", and it is worth trying that before
+suspecting the wiring -- the JTAG and serial paths both stay up across it, which
+is exactly what makes it an easy thing to overlook.

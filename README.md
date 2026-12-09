@@ -102,7 +102,7 @@ There is no timer in this design, so the ~7.7s timeout is a counted loop. It
 stops a stalled transfer from wedging the board, and gives a person time to
 start the host tool after typing `L` by hand.
 
-### SD card: written, and not yet working end to end
+### SD card and booting from it
 
 The monitor, the serial loader and the SD driver all live in the FPGA's boot
 ROM together, deliberately:
@@ -137,25 +137,61 @@ is one thing to trust rather than two. Every header field is validated before
 it is acted on, because a blank card is full of `$00` or `$FF` and neither
 should be able to talk the ROM into jumping somewhere arbitrary.
 
-**Status: the card initialised correctly once and has been silent since.**
+**Working, verified end to end on hardware.** Starting from a blank card:
 
 ```
+> C
 card-detect pin reads 0
 card: high capacity (SDHC/SDXC), block addressed
+> W 3E8 100000
+ok
+> R 3E8 101000
+ok
+> M 101000
+101000: 68 65 6C 6C 6F 20 73 64 00 11 22 33 44 55 66 77  hello sd.."3DUfw
 ```
 
-That is a real result -- CMD0, CMD8, ACMD41 and CMD58 all answered, and the
-card self-reported as block-addressed. Sector reads at 12.5MHz then failed, and
-every attempt since returns `R1 = FF`, meaning the card is not driving MISO at
-all. What is ruled out: the pin assignments (`sdMiso` 51, `sdMosi` 53, `sdSclk`
-54, `sdCsN` 58, verified in the fitter's pin report), the I/O decode (the UART
-works through the same `doAccess` path), and the firmware (byte-identical init
-to the run that succeeded). `FF` is what a *deselected* card looks like, not a
-wedged one. The card's own power never goes away when the FPGA is
-reconfigured, so the next step is a power cycle.
+That round trip writes a pattern to sector 1000, reads it back to a *different*
+address that was pre-filled with `$FF`, and gets the pattern -- so neither side
+is reading a stale copy of itself.
+
+Then install an image and reset into it:
+
+```
+loaded 000000E6 bytes at 100000..1000E5 sum 2D6790BC ok
+> I 100000 E6
+writing image... installed
+
+68SEC000 MONITOR
+  ROM, decode, /DTACK and UART1 all working; no stack used yet.
+stack memory ok
+sram test (address-as-data, 512K)... pass
+booting from sd... ok
+hello from SRAM, running at 100000
+sum 1..100 = 13BA
+boot image returned
+>
+```
+
+The SRAM test runs **before** the SD boot and fills `$100000` onwards with
+address-as-data, so it destroys anything previously in SRAM. `running at
+100000` printing after it is therefore proof the image came off the card and
+not out of a leftover copy in memory. `boot image returned` is the `jsr` path:
+an image that returns lands in the monitor.
+
+`sbt installDemo` does the whole thing in one command.
+
+Two paths worth knowing because they are the recovery routes, both tested:
+
+- **No valid header** -- `sd boot: no boot header on sector 0`, then the
+  monitor. A blank card simply falls through.
+- **A character waiting in the UART at boot** suppresses the SD boot entirely
+  and goes straight to the prompt. That is the way out of a boot image that
+  runs but misbehaves, since a reset comes back through the same check.
 
 See `docs/board-notes.md` for the SPI clock-rate reasoning, which is the part
-most likely to be reused.
+most likely to be reused, and for why a card that stops answering needs the
+*module* power-cycled.
 
 Exceptions are reported rather than silent -- `EXCEPTION sr=2700 pc=00100000`
 -- and return to the prompt, with separate handlers for the seven-word bus and
