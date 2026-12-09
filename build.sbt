@@ -21,6 +21,7 @@
 //   sbt loadDemo                  push hello.bin into SRAM over UART1 and run it
 //   sbt "loadImage <file> [addr]" push any raw binary into SRAM and run it
 //   sbt installDemo               push hello.bin in and write it to the SD card as the boot image
+//   sbt configFlashM68kGlue       write the module's EPCS so the FPGA configures itself at power-on
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -47,6 +48,7 @@ lazy val hdl = (project in file("hdl"))
 lazy val quartusBin = settingKey[File]("Quartus bin/ directory")
 lazy val jtagCable  = settingKey[String]("cable name for quartus_pgm")
 lazy val serialPort = settingKey[String]("host tty UART1 appears on")
+lazy val epcsDevice = settingKey[String]("CoreEP4CE6 serial configuration device")
 
 ThisBuild / quartusBin := file(sys.props.getOrElse("quartusBin",
   sys.env.getOrElse("QUARTUS_BIN", "/opt/altera/18.1/quartus/bin")))
@@ -54,6 +56,12 @@ ThisBuild / jtagCable  := sys.props.getOrElse("jtagCable", "USB-Blaster")
 // UART1 is a CH340E, which the ch341 driver exposes as ttyUSB -- not the ttyACM an MCP2221A
 // would give. UART0 is wired identically but does not enumerate (see docs/board-notes.md).
 ThisBuild / serialPort := sys.props.getOrElse("serialPort", "/dev/ttyUSB0")
+// The sibling project's CoreEP4CE6 read back silicon ID 0x14, which is EPCS16 (EPCS4 is 0x12,
+// EPCS64 0x16). Same Waveshare module, so that is the default -- but it is a setting rather than
+// a hardcode because the ID is a property of the board in front of you, not of the design.
+// configFlashM68kGlue logs whatever the programmer reports; override with -DepcsDevice=... if it
+// disagrees.
+ThisBuild / epcsDevice := sys.props.getOrElse("epcsDevice", "EPCS16")
 
 lazy val m68kPrefix = settingKey[String]("GNU binutils program prefix for m68k")
 
@@ -79,6 +87,7 @@ lazy val busSpy = taskKey[Unit]("load the spy bitstream and decode the bus trace
 lazy val generateM68kProbe = taskKey[Unit]("generate Verilog for the bring-up bitstream")
 lazy val fitM68kProbe      = taskKey[Unit]("full Quartus compile of the bring-up bitstream")
 lazy val programM68kProbe  = taskKey[Unit]("configure the FPGA with the probe over JTAG")
+lazy val configFlashM68kGlue = taskKey[Unit]("write the module's EPCS so the FPGA self-configures")
 
 def quartusTool(bin: File, tool: String): String = {
   val f = bin / tool
@@ -144,6 +153,73 @@ def assembleM68k(fw: File, pfx: String, stem: String, ldName: String, log: Logge
     log.info(s"$stem.bin: ${bin.length()} bytes")
     bin
   }
+}
+
+// Quartus ships prebuilt Serial Flash Loader images keyed by JTAG IDCODE. The EP4CE6's is
+// 020F10DD -- shared with the Cyclone 10 LP 10CL006, which is why jtagconfig names both.
+def sflImage(bin: File, idcode: String): File =
+  bin.getParentFile / "common" / "devinfo" / "programmer" / s"sfl_enhanced_01_$idcode.sof"
+
+// Cyclone IV E is SRAM-configured: a .sof lasts until power-down, which is why every task above
+// needs a USB-Blaster attached. To make the board come up on its own the bitstream has to go
+// into the module's EPCS serial configuration flash, which the FPGA reads in Active Serial mode
+// at power-on. No RTL or pin change is needed: the AS pins (ASDO/DATA1 6, nCSO 8, DCLK 12,
+// DATA0 13) are all reserved and unused by this design, as the fitter's pin report confirms, and
+// MSEL[2:0] (94/96/97) are strapped on the module.
+//
+// The two-step is the part worth recording, because the failure looks like a cable fault and is
+// not one. Programming a .jic writes the flash *through* the FPGA, which must first be
+// configured with a Serial Flash Loader. The Programmer GUI does that implicitly; the command
+// line does not, so `quartus_pgm -o "p;x.jic"` on its own fails with "Flash Loader IP not loaded
+// on device 1". So load Quartus's prebuilt SFL for this IDCODE first, then program the .jic.
+//
+// This leaves the FPGA holding the SFL rather than the glue, so a power cycle is required to run
+// what was just written -- and on this board that means switching the CoreEP4CE6 off and on,
+// because the module feeds the whole thing (see docs/board-notes.md). That is also what makes
+// the result unambiguous: a power cycle clears SRAM configuration, so whatever runs afterwards
+// came out of the EPCS.
+//
+// Power-on is safe here, which is not obvious and is worth knowing. During configuration every
+// user I/O is tri-stated with a weak pull-up, so /RESET and /HALT float high and the 68SEC000 is
+// NOT held in reset. It does not matter, because cpuClk is an FPGA output too and therefore
+// static: a 68000 with no clock edges cannot execute anything, and /CE on the SRAM floats high
+// so nothing is driving the bus either. The instant the FPGA takes over, its POR counter starts
+// from zero and asserts /RESET and /HALT for 168ms.
+configFlashM68kGlue := {
+  val log      = streams.value.log
+  val bin      = quartusBin.value
+  val boardDir = (ThisBuild / baseDirectory).value / "boards" / "coreep4ce6-m68k"
+  val sof      = boardDir / "output_files" / "m68k_glue.sof"
+  if (!sof.exists()) sys.error(s"$sof does not exist -- run `sbt fitM68kGlue` first")
+  val jic = boardDir / "output_files" / "m68k_glue.jic"
+
+  val dev = epcsDevice.value
+  log.info(s"quartus_cpf -c -d $dev -s EP4CE6E22C8 ${sof.getName} ${jic.getName}")
+  val cpf = Process(Seq(quartusTool(bin, "quartus_cpf"), "-c", "-d", dev, "-s", "EP4CE6E22C8",
+                        sof.getAbsolutePath, jic.getAbsolutePath), boardDir) !
+    ProcessLogger(l => if (l.contains("Error")) log.error(l.trim), l => log.error(l))
+  if (cpf != 0) sys.error(s"quartus_cpf failed (exit $cpf)")
+
+  val sfl = sflImage(bin, "020f10dd")
+  if (!sfl.exists()) sys.error(s"Serial Flash Loader image not found at $sfl")
+  log.info(s"loading the Serial Flash Loader (${sfl.getName}) -- required before a .jic write")
+  // Not programImage: that resolves names inside a board's output_files/, and this image lives
+  // in the Quartus install tree.
+  val sflRc = Process(Seq(quartusTool(bin, "quartus_pgm"), "-c", jtagCable.value, "-m", "JTAG",
+                          "-o", s"p;${sfl.getAbsolutePath}"), boardDir) !
+    ProcessLogger(l => if (l.contains("successful") || l.contains("Error")) log.info(l.trim),
+                  l => log.error(l))
+  if (sflRc != 0) sys.error(s"loading the Serial Flash Loader failed (exit $sflRc)")
+
+  log.info("programming + verifying the EPCS")
+  val rc = Process(Seq(quartusTool(bin, "quartus_pgm"), "-c", jtagCable.value, "-m", "JTAG",
+                       "-o", s"pv;${jic.getAbsolutePath}"), boardDir) !
+    ProcessLogger(l => if (Seq("silicon ID", "successful", "Error").exists(l.contains))
+                         log.info(l.trim),
+                  l => log.error(l))
+  if (rc != 0) sys.error(s"EPCS programming failed (exit $rc) -- if it could not recognise the " +
+                        s"silicon ID, try -DepcsDevice=EPCS4 or EPCS64")
+  log.info("done -- POWER CYCLE the CoreEP4CE6 to boot from the EPCS (the FPGA holds the SFL now)")
 }
 
 // The boot ROM is a *generation-time* input: Cyclone IV initialises M9K from the programming

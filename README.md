@@ -206,6 +206,53 @@ Memory map, decoding on A23-A20:
 | `$F00001`, `$F00003` | UART data and status, odd addresses so `move.b` lands on `/LDS` and D7-D0 |
 | `$F00005`, `$F00007`, `$F00009` | SPI data, status and control for the microSD card |
 
+### Standalone boot: two non-volatile stages
+
+Everything above configures the Cyclone IV over JTAG, which is SRAM
+configuration -- it lasts until power-down. `sbt configFlashM68kGlue` writes the
+bitstream into the module's **EPCS16** serial configuration flash, which the
+FPGA reads in Active Serial mode at power-on. The device was read back rather
+than assumed: the programmer reports `Device 1 silicon ID is 0x14`, which is
+EPCS16 (EPCS4 is `0x12`, EPCS64 `0x16`).
+
+That leaves the board with two non-volatile stages and nothing attached but
+power:
+
+| stage | lives in | holds |
+|---|---|---|
+| 1 | module's EPCS16 | the bitstream, with the boot ROM baked into M9K |
+| 2 | microSD sector 0 onwards | the application image |
+
+So power-on goes: FPGA self-configures from EPCS, its POR holds the 68000 in
+reset for 168ms, the CPU boots the ROM monitor, the monitor tests the SRAM, and
+then it loads and runs the image off the card.
+
+No RTL or pin change was needed. The AS pins -- ASDO/DATA1 (6), nCSO (8), DCLK
+(12), DATA0 (13) -- are all reserved and unused by this design, as the fitter's
+pin report confirms, and MSEL[2:0] (94/96/97) are strapped on the module.
+
+**The two-step is the part worth knowing**, because its failure looks like a
+cable fault and is not one. Programming a `.jic` writes the flash *through* the
+FPGA, which must first be configured with a Serial Flash Loader. The Programmer
+GUI does that implicitly; the command line does not, so `quartus_pgm -o
+"p;x.jic"` on its own fails with `Flash Loader IP not loaded on device 1`.
+Quartus ships prebuilt SFL images keyed by JTAG IDCODE, so the task loads
+`sfl_enhanced_01_020f10dd.sof` first (020F10DD being the EP4CE6's IDCODE, shared
+with the Cyclone 10 LP 10CL006 -- which is why `jtagconfig` names both) and then
+programs the `.jic`.
+
+The task leaves the FPGA holding the SFL rather than the glue, so a **power
+cycle at the CoreEP4CE6** is required to run what was just written. That is also
+what makes the result unambiguous: a power cycle clears SRAM configuration, so
+anything running afterwards came out of the EPCS.
+
+Power-on is safe here, which is not obvious. During configuration every user I/O
+is tri-stated with a weak pull-up, so `/RESET` and `/HALT` float high and the
+68SEC000 is **not** held in reset. It does not matter, because `cpuClk` is an
+FPGA output too and therefore static -- a 68000 with no clock edges cannot
+execute anything -- and the SRAM's `/CE` floats high, so nothing is driving the
+bus either. The instant the FPGA takes over, its POR counter starts from zero.
+
 ## Tasks
 
 | task | does |
