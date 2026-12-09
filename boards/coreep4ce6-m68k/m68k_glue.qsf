@@ -122,3 +122,19 @@ set_location_assignment PIN_129 -to ctsN
 # ---- status ----
 # Net "115": FPGA pin 115 -> R69 (680R) -> D69 -> 0V.
 set_location_assignment PIN_115 -to led
+
+# microSD (J6), in SPI mode. The socket's SD-mode names are what the schematic uses; the
+# mapping is fixed by the card: DAT3 = CS, CMD = card data in, DAT0 = card data out.
+# DAT1 (PIN_52) and DAT2 (PIN_55) are unused in SPI mode and are left to RESERVE_ALL_UNUSED_PINS,
+# which tri-states them with a weak pull-up -- which is what the SD spec wants for them anyway.
+set_location_assignment PIN_58 -to sdCsN
+set_location_assignment PIN_54 -to sdSclk
+set_location_assignment PIN_53 -to sdMosi
+set_location_assignment PIN_51 -to sdMiso
+set_location_assignment PIN_60 -to sdCd
+# The board has no pull-ups on the SD lines. MISO needs one so an absent or unselected card reads
+# as idle-high rather than floating, and the card-detect switch needs one to have a high level to
+# pull down at all.
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sdMiso
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sdCd
+

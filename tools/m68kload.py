@@ -5,6 +5,7 @@ SRAM over UART1 and optionally run it.
     tools/m68kload.py hello.bin                 load at $100000
     tools/m68kload.py --addr 110000 hello.bin   load somewhere else
     tools/m68kload.py --run hello.bin           load, then G, then relay output
+    tools/m68kload.py --install hello.bin       load, then write it to the SD card so it boots
 
 The protocol is deliberately lopsided: the parameters travel on the monitor's
 command line and only the payload is raw.
@@ -94,6 +95,10 @@ def main():
                     help="hex load address, default 100000 (the base of the SRAM)")
     ap.add_argument("--run", action="store_true",
                     help="G the load address afterwards and relay what it prints")
+    ap.add_argument("--install", action="store_true",
+                    help="after loading, I it onto the SD card so the board boots it")
+    ap.add_argument("--entry", default=None,
+                    help="hex entry point for --install, default the load address")
     ap.add_argument("--relay", type=float, default=5.0,
                     help="seconds to relay output after --run (default 5)")
     args = ap.parse_args()
@@ -140,6 +145,21 @@ def main():
             sys.exit("transfer failed -- the image in SRAM is not what was sent")
         if " ok" not in tail:
             sys.exit("unrecognised reply from the monitor")
+
+        # The board builds the boot header itself, including the checksum -- deliberately, so
+        # that the value written is produced by the same code that will later verify it. All the
+        # host does is say where the image is and how long it is, which it already knows.
+        if args.install:
+            entry = f" {int(args.entry, 16):X}" if args.entry else ""
+            print(f"--- I {addr:X} {len(data):X}{entry}")
+            type_line(fd, f"I {addr:X} {len(data):X}{entry}")
+            # Writing a megabyte-class image is many sector writes, each of which can take the
+            # card up to 250ms of flash programming, so this waits far longer than a load does.
+            ok, seen = wait_for(fd, b"\r\n> ", 60.0)
+            tail = seen.decode("latin-1", "replace").strip()
+            print(tail.split("\n", 1)[-1] if "\n" in tail else tail)
+            if not ok or "installed" not in tail:
+                sys.exit("install failed -- the card does not hold a bootable image")
 
         if args.run:
             print(f"--- G {addr:X} ---")

@@ -20,6 +20,7 @@
 //   sbt demoImage                 assemble firmware/m68k/hello.S -> hello.bin
 //   sbt loadDemo                  push hello.bin into SRAM over UART1 and run it
 //   sbt "loadImage <file> [addr]" push any raw binary into SRAM and run it
+//   sbt installDemo               push hello.bin in and write it to the SD card as the boot image
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -65,6 +66,7 @@ lazy val bootRom = taskKey[File]("assemble firmware/m68k/boot.S into boot.bin")
 lazy val demoImage = taskKey[File]("assemble firmware/m68k/hello.S into hello.bin")
 lazy val loadDemo = taskKey[Unit]("load hello.bin into SRAM over UART1 and run it")
 lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and run it")
+lazy val installDemo = taskKey[Unit]("load hello.bin and install it on the SD card as the boot image")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -124,7 +126,10 @@ def assembleM68k(fw: File, pfx: String, stem: String, ldName: String, log: Logge
   val obj = fw / s"$stem.o"
   val elf = fw / s"$stem.elf"
   val bin = fw / s"$stem.bin"
-  val stale = !bin.exists() || Seq(src, ld).exists(_.lastModified() > bin.lastModified())
+  // Every .S in the directory counts as a dependency, not just the named one: boot.S pulls in
+  // sd.S with .include, and a staleness check that missed it would silently ship a stale ROM.
+  val deps  = Option(fw.listFiles()).toSeq.flatten.filter(_.getName.endsWith(".S")) :+ ld
+  val stale = !bin.exists() || deps.exists(_.lastModified() > bin.lastModified())
   if (!stale) { log.debug(s"$stem.bin up to date"); bin }
   else {
     def run(cmd: Seq[String]): Unit = {
@@ -152,10 +157,11 @@ demoImage := assembleM68k((ThisBuild / baseDirectory).value / "firmware" / "m68k
 
 // The point of the serial loader: this path involves no Quartus compile at all. Changing an
 // image and seeing it run is two seconds, against two minutes to rebake the M9K.
-def loadAndRun(base: File, port: String, image: File, addr: String, log: Logger): Unit = {
+def loadAndRun(base: File, port: String, image: File, addr: String, log: Logger,
+               extra: Seq[String] = Nil): Unit = {
   if (!image.exists()) sys.error(s"$image does not exist")
   val cmd = Seq("python3", "-I", "-B", (base / "tools" / "m68kload.py").getAbsolutePath,
-                "--port", port, "--addr", addr, "--run", image.getAbsolutePath)
+                "--port", port, "--addr", addr, "--run") ++ extra :+ image.getAbsolutePath
   log.info(cmd.mkString(" "))
   val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
   if (rc != 0) sys.error(s"m68kload.py failed (exit $rc)")
@@ -164,6 +170,15 @@ def loadAndRun(base: File, port: String, image: File, addr: String, log: Logger)
 loadDemo := {
   val base = (ThisBuild / baseDirectory).value
   loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log)
+}
+
+// Load and then install, so the board boots it at the next reset with nothing attached but
+// power. The image goes over the UART and onto the card without a card reader ever being
+// involved, which is the point of having the SD driver in ROM alongside the monitor.
+installDemo := {
+  val base = (ThisBuild / baseDirectory).value
+  loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log,
+             extra = Seq("--install"))
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

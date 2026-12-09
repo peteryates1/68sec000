@@ -25,6 +25,11 @@
         .equ    USTAT,    3
         .equ    RXRDY,    0          | status bit 0
         .equ    TXBUSY,   1          | status bit 1
+        .equ    SPIDAT,   5          | write starts a byte transfer, read gives the byte back
+        .equ    SPISTA,   7          | bit 0 = transfer busy, bit 1 = card-detect pin level
+        .equ    SPICTL,   9          | bit 0 = select the card, bit 1 = 12.5MHz instead of 391kHz
+        .equ    SPIBUSY,  0
+        .equ    SPICD,    1
 
         .equ    SRAMBASE, 0x100000
         .equ    SRAMTOP,  0x180000   | initial SSP; stack grows down from here
@@ -95,7 +100,20 @@ n_halt:
 stack_ok:
         lea     msg_stackok, %a0
         bsr     puts                 | subroutines are safe from here
+        | SDTYPE lives above TESTEND, so the SRAM test does not clear it and at power-on it holds
+        | whatever the chip came up with. Clearing it here means that skipping the SD boot cannot
+        | leave R or W believing a card is initialised when it is not.
+        clr.b   SDTYPE
         bsr     sramtest
+
+| Try the card, unless someone is already typing. A character waiting in the UART means "give me
+| the monitor" -- which is the recovery path for a boot image that runs but misbehaves, since a
+| reset comes back through here. An image that fails to load needs no escape: bootsd prints why
+| and returns, and the monitor is the next thing after it.
+        btst    #RXRDY, USTAT(%a6)
+        bne     no_sd_boot
+        bsr     bootsd               | does not return if it succeeds
+no_sd_boot:
         bra     monitor
 
 | ---------------------------------------------------------------------------
@@ -124,6 +142,14 @@ monitor:
         beq     cmd_g
         cmp.b   #'L', %d3
         beq     cmd_l
+        cmp.b   #'C', %d3
+        beq     cmd_c
+        cmp.b   #'R', %d3
+        beq     cmd_r
+        cmp.b   #'W', %d3
+        beq     cmd_w
+        cmp.b   #'I', %d3
+        beq     cmd_i
         cmp.b   #'T', %d3
         beq     cmd_t
 cmd_err:
@@ -208,6 +234,7 @@ cmd_g:
         beq     cmd_err
         move.l  %d0, %a2
         jsr     (%a2)
+        lea     IOBASE, %a6          | loaded code owes us nothing, and we print next
         lea     msg_back, %a0
         bsr     puts
         bra     monitor
@@ -613,7 +640,15 @@ msg_help:
         .ascii  "  D <addr> <bb> ...   deposit bytes\r\n"
         .ascii  "  G <addr>            call it (rts returns here)\r\n"
         .ascii  "  L <addr> <len>      load a raw image (tools/m68kload.py)\r\n"
+        .ascii  "  C                   bring up the SD card, report what it is\r\n"
+        .ascii  "  R <sector> <addr>   read one 512-byte sector\r\n"
+        .ascii  "  W <sector> <addr>   write one 512-byte sector\r\n"
+        .ascii  "  I <addr> <len> [<e>] install an image on the card so it boots\r\n"
         .ascii  "  T                   rerun the sram test\r\n"
         .ascii  "  ?                   this\r\n"
         .byte   0
         .even
+
+| The SD card driver and its monitor commands. Included rather than linked separately so that it
+| shares the equates and console primitives above instead of duplicating them.
+        .include "sd.S"

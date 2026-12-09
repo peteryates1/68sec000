@@ -21,10 +21,14 @@ import spinal.lib.com.uart._
 //   $100000  SRAM, 512KB. CPU A1-A18 already reach the IS61WV25616's A0-A17 on the PCB.
 //   $F00001  UART data    (read: received byte; write: transmit byte)
 //   $F00003  UART status  (bit 0 = RX ready, bit 1 = TX busy)
+//   $F00005  SPI data     (write: start a transfer; read: what came back from the last one)
+//   $F00007  SPI status   (bit 0 = busy, bit 1 = card-detect pin level)
+//   $F00009  SPI control  (bit 0 = select the card, bit 1 = fast clock)
 //
-// Both UART registers sit at ODD addresses so that a `move.b` asserts /LDS and lands on D7-D0 --
-// the conventional place for an 8-bit peripheral on a 16-bit 68k bus. Reads replicate the byte
-// into both lanes, so a word read works too and costs nothing.
+// All of them sit at ODD addresses so that a `move.b` asserts /LDS and lands on D7-D0 -- the
+// conventional place for an 8-bit peripheral on a 16-bit 68k bus. Reads replicate the byte into
+// both lanes, so a word read works too and costs nothing. Decoded on A3-A1, so the I/O page has
+// room for eight byte registers before anything has to move.
 //
 // Signal directions worth stating, because two of them are counter-intuitive and one was
 // originally wrong here:
@@ -89,6 +93,17 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val rxd  = in Bool()
     val txd  = out Bool()
     val ctsN = out Bool()
+
+    // ---- microSD, in SPI mode (J6) ----
+    // The socket's SD-mode names are what the schematic uses, and the mapping to SPI is fixed by
+    // the card: DAT3 is CS, CMD is the card's data IN (so our MOSI), DAT0 is its data OUT (our
+    // MISO). DAT1 and DAT2 are unused in SPI mode and are left to the .qsf's blanket reserve,
+    // which tri-states them with a weak pull-up -- which is what the SD spec asks for anyway.
+    val sdCsN  = out Bool()
+    val sdSclk = out Bool()
+    val sdMosi = out Bool()
+    val sdMiso = in Bool()
+    val sdCd   = in Bool()
 
     // ---- status ----
     val led = out Bool()
@@ -209,6 +224,83 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // the same reason, as the w65c02 glue's uartTxBusy.
     when(uartCtrl.io.write.fire) { txBusy := False }
 
+    // ---- SPI master for the microSD card ----
+    // Mode 0, MSB first, byte at a time: SCLK idles low, the card samples MOSI on the rising
+    // edge and we sample MISO on the same edge. That is what an SD card in SPI mode requires,
+    // and it is also the cheapest thing to build -- one half-period counter and a shift
+    // register.
+    //
+    // Two clock rates, because the card demands both: an SD card must be initialised at no more
+    // than 400kHz and only then allowed faster. 50MHz/128 = 391kHz and 50MHz/16 = 3.125MHz, and
+    // selecting between them is one register bit rather than a programmable divider nobody would
+    // ever set to a third value. Why 3.125MHz and not the 25MHz the card would allow: see the
+    // note on the MISO synchroniser below.
+    //
+    // Byte at a time rather than a sector at a time, and deliberately: the firmware polls `busy`
+    // between bytes, which costs about 20 CPU clocks (3.2us) against the 0.64us the transfer
+    // itself takes at 12.5MHz. A 512-byte sector therefore lands at roughly 2ms, so a 32KB boot
+    // image is ~130ms. That is fast enough that a DMA engine would be optimising the wrong
+    // thing, and a polled byte interface is something the monitor can drive by hand to debug a
+    // card -- which is the part that actually matters during bring-up.
+    val spiFast  = Reg(Bool()) init False
+    val spiCsOn  = Reg(Bool()) init False   // "select the card": the pin is active-low
+    val spiShift = Reg(Bits(8 bits)) init 0
+    val spiRx    = Reg(Bits(8 bits)) init 0
+    val spiPhase = Reg(UInt(5 bits)) init 0 // half-clock phases left; 16 = one byte
+    val spiSclk  = Reg(Bool()) init False
+    val spiHalf  = Reg(UInt(7 bits)) init 0
+    val spiBusy  = spiPhase =/= 0
+
+    // MISO is genuinely asynchronous to clk50 -- it comes out of the card -- so it is registered
+    // twice before being shifted in. Without this a sector read is a coin flip.
+    //
+    // That synchroniser is what sets the clock ceiling, and it is worth being explicit about why
+    // rather than picking a rate that looks fast. Sampling happens on the rising edge, as mode 0
+    // requires, and the value seen there is the pin's level two clk50 ticks (40ns) earlier. So
+    // the card's output must be settled 40ns before each rising edge -- i.e. it has
+    // (half-period - 40ns) after the previous falling edge in which to drive the next bit.
+    //
+    // At 12.5MHz the half-period IS 40ns, leaving a budget of zero, and that is not a
+    // theoretical worry: at that rate every transfer failed on hardware while initialisation at
+    // 391kHz worked perfectly. Sampling on the falling edge instead looks like it should fix it
+    // and made things worse -- initialisation stopped working too -- so the rate is what gets
+    // fixed here, not the edge.
+    //
+    // 50MHz/16 = 3.125MHz gives a 160ns half-period and therefore 120ns of settling budget,
+    // comfortably past anything an SD card needs. The throughput cost is close to nothing,
+    // because the bottleneck is not the SPI clock: the CPU's polled byte loop costs about 3.2us
+    // per byte against 2.56us for the transfer itself, so the card is already waiting for the
+    // 68000 rather than the other way round.
+    val miso = BufferCC(io.sdMiso, init = False)
+
+    val halfLimit = spiFast ? U(7, 7 bits) | U(63, 7 bits)
+
+    when(spiBusy) {
+      when(spiHalf === halfLimit) {
+        spiHalf  := 0
+        spiPhase := spiPhase - 1
+        when(!spiSclk) {
+          // Rising edge: the card takes MOSI now, and its own bit is on MISO now.
+          spiSclk := True
+          spiRx   := spiRx(6 downto 0) ## miso
+        } otherwise {
+          // Falling edge: advance to the next bit, so MOSI is settled well before the next rise.
+          spiSclk  := False
+          spiShift := spiShift(6 downto 0) ## False
+        }
+      } otherwise {
+        spiHalf := spiHalf + 1
+      }
+    }
+
+    io.sdSclk := spiSclk
+    io.sdCsN  := !spiCsOn
+    // High when idle: a deselected card should see MOSI high, and the 74 warm-up clocks the
+    // initialisation sequence needs are sent as $FF bytes anyway.
+    io.sdMosi := spiBusy ? spiShift.msb | True
+
+    val spiStatus = B(0, 6 bits) ## io.sdCd ## spiBusy
+
     // One side effect per bus cycle. Without this latch a read of the data register would
     // consume the received byte on every clk50 tick the cycle is open -- 32 of them -- and a
     // write would restart the transmitter just as many times.
@@ -217,18 +309,32 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val doAccess = cycleActive && ready && !accessDone
     when(doAccess) { accessDone := True }
 
-    val ioIsStatus = io.cpuA(1)
+    val ioReg = io.cpuA(3 downto 1) // 0 UART data, 1 UART status, 2 SPI data, 3 SPI status, 4 SPI control
     when(doAccess && isIo) {
       when(rwN) {
-        when(!ioIsStatus) { rxReady := False } // reading the data register consumes the byte
+        when(ioReg === 0) { rxReady := False } // reading the data register consumes the byte
       } otherwise {
         // In spy mode the FPGA owns the transmitter, so a CPU write is accepted and discarded
         // rather than fighting the dump for it.
         if (!spy) {
-          when(!ioIsStatus) {
+          when(ioReg === 0) {
             txData := io.cpuD(7 downto 0)
             txBusy := True
           }
+        }
+        // A write to the SPI data register starts a transfer. Ignored while one is in flight:
+        // the firmware polls `busy`, but a dropped byte and a corrupted one are very different
+        // things to debug, and refusing costs one comparator.
+        when(ioReg === 2 && !spiBusy) {
+          spiShift := io.cpuD(7 downto 0)
+          spiRx    := 0
+          spiSclk  := False
+          spiHalf  := 0
+          spiPhase := 16
+        }
+        when(ioReg === 4) {
+          spiCsOn := io.cpuD(0)
+          spiFast := io.cpuD(1)
         }
       }
     }
@@ -307,8 +413,13 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
 
     // ---- driving the shared data bus ----
     val readByte = Bits(8 bits)
-    readByte := rxData
-    when(ioIsStatus) { readByte := uartStatus }
+    readByte := B(0, 8 bits)
+    switch(ioReg) {
+      is(0) { readByte := rxData }
+      is(1) { readByte := uartStatus }
+      is(2) { readByte := spiRx }
+      is(3) { readByte := spiStatus }
+    }
 
     val readData = Bits(16 bits)
     readData := romData

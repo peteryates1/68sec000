@@ -51,8 +51,111 @@ Monitor commands:
 | `M <addr>` | dump 16 bytes, hex and ASCII |
 | `D <addr> <bb> ...` | deposit bytes |
 | `G <addr>` | call it; an `rts` comes back to the prompt |
+| `L <addr> <len>` | load a raw image over the UART (see `tools/m68kload.py`) |
+| `C` | bring up the SD card and report what it is |
+| `R <sector> <addr>` | read one 512-byte sector |
+| `W <sector> <addr>` | write one 512-byte sector |
+| `I <addr> <len> [<entry>]` | install an image on the card as the boot image |
 | `T` | rerun the SRAM test |
 | `?` | help |
+
+### The serial loader
+
+`L` takes a raw image into SRAM at full line rate, so changing a program and
+seeing it run is a five-second round trip (`sbt loadDemo`) against a two-minute
+Quartus compile to rebake the M9K.
+
+Both parameters are on the command line and are validated **before** the board
+says `READY`. That is the point of putting them there rather than in the stream:
+by the time the first raw byte is accepted the destination range is known good
+and the stream is bounded, so a mistyped command cannot be read as data and a
+wrong length cannot scribble over the monitor's own variables. No magic number
+and no framing are needed as a result.
+
+What makes it lossless matters, because the UART has exactly one byte of
+buffering and no overrun flag -- a byte arriving before the previous one is read
+is lost *silently*. 115200 baud is a byte every 87us, 543 clocks at 6.25MHz; the
+receive loop costs about 150 including the `bsr`/`rts`. The margin is the
+mechanism, so the loop does not echo.
+
+The checksum rotates before adding (`rol.l #1` / `add.l`) rather than summing.
+The ten clocks buy order-dependence, and that earned its place on the first
+hardware test: transposing two payload bytes is caught, where a plain additive
+sum reports `ok`.
+
+All six paths are verified on hardware:
+
+```
+loaded 000000E6 bytes at 100000..1000E5 sum 2D6790BC ok
+hello from SRAM, running at 100000
+sum 1..100 = 13BA
+returned
+
+one bit flipped in the checksum   -> MISMATCH -- host said FBFFFFBE
+two payload bytes transposed      -> MISMATCH -- host said FBFFFFBF
+load address below the SRAM       -> range: must fit inside 100000..17F000
+length reaching the variables     -> range: must fit inside 100000..17F000
+truncated transfer                -> timeout, transfer abandoned
+```
+
+There is no timer in this design, so the ~7.7s timeout is a counted loop. It
+stops a stalled transfer from wedging the board, and gives a person time to
+start the host tool after typing `L` by hand.
+
+### SD card: written, and not yet working end to end
+
+The monitor, the serial loader and the SD driver all live in the FPGA's boot
+ROM together, deliberately:
+
+- **It is the only way to seed a blank card.** With SD *write* access in ROM the
+  path is UART-load into SRAM, `I` to write it to sectors, reset -- the card
+  never leaves the slot and no card reader is involved.
+- **It cannot be bricked.** The ROM is baked into the bitstream, so whatever is
+  on the card the monitor is still there. SD boot is a *checked* step that falls
+  back to the monitor, so a bad image costs a reset, not a reflash.
+- **Capacity is not a constraint**: 4,704 bytes of 8,192, and the ROM is 24% of
+  the device's M9K.
+
+A filesystem is deliberately **not** in ROM. FAT16/32 read is two to three
+kilobytes of fiddly assembly, it is the hardest thing here to debug, and raw
+sectors plus a header are enough to boot. If dropping a file on the card from a
+PC ever matters, that is a job for loaded code.
+
+Boot header, in sector 0, with the image following from sector 1:
+
+| offset | field |
+|---|---|
+| 0 | `"68SB"` |
+| 4 | load address |
+| 8 | length in bytes |
+| 12 | entry address |
+| 16 | checksum -- the same rotate-then-add the serial loader uses |
+
+One checksum algorithm for both paths is the point: an image that arrived over
+the UART and an image that came off the card are checked the same way, so there
+is one thing to trust rather than two. Every header field is validated before
+it is acted on, because a blank card is full of `$00` or `$FF` and neither
+should be able to talk the ROM into jumping somewhere arbitrary.
+
+**Status: the card initialised correctly once and has been silent since.**
+
+```
+card-detect pin reads 0
+card: high capacity (SDHC/SDXC), block addressed
+```
+
+That is a real result -- CMD0, CMD8, ACMD41 and CMD58 all answered, and the
+card self-reported as block-addressed. Sector reads at 12.5MHz then failed, and
+every attempt since returns `R1 = FF`, meaning the card is not driving MISO at
+all. What is ruled out: the pin assignments (`sdMiso` 51, `sdMosi` 53, `sdSclk`
+54, `sdCsN` 58, verified in the fitter's pin report), the I/O decode (the UART
+works through the same `doAccess` path), and the firmware (byte-identical init
+to the run that succeeded). `FF` is what a *deselected* card looks like, not a
+wedged one. The card's own power never goes away when the FPGA is
+reconfigured, so the next step is a power cycle.
+
+See `docs/board-notes.md` for the SPI clock-rate reasoning, which is the part
+most likely to be reused.
 
 Exceptions are reported rather than silent -- `EXCEPTION sr=2700 pc=00100000`
 -- and return to the prompt, with separate handlers for the seven-word bus and
@@ -65,6 +168,7 @@ Memory map, decoding on A23-A20:
 | `$000000` | boot ROM, 8KB M9K, read-only; reset SSP/PC vectors live here |
 | `$100000` | SRAM, 512KB (CPU A1-A18 -> SRAM A0-A17, already wired that way) |
 | `$F00001`, `$F00003` | UART data and status, odd addresses so `move.b` lands on `/LDS` and D7-D0 |
+| `$F00005`, `$F00007`, `$F00009` | SPI data, status and control for the microSD card |
 
 ## Tasks
 

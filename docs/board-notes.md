@@ -339,3 +339,49 @@ Measured on this device, because it decides how the boot ROM is built:
 
 So the boot ROM gets a registered read and the extra cycle is absorbed in
 `/DTACK`. EP4CE6 has 276,480 memory bits, so an 8KB 16-bit-wide ROM is 24%.
+
+## The SPI clock ceiling is set by the MISO synchroniser, not by the card
+
+The SD card's own limit is 25MHz, and picking a rate near it would be wrong on
+this design for a reason worth writing down because it generalises to any
+synchronised SPI input.
+
+MISO comes out of the card and is genuinely asynchronous to `clk50`, so it goes
+through `BufferCC` -- two flip-flops, 40ns. Sampling happens on the rising edge
+of SCLK, as mode 0 requires, and the value visible *there* is the pin's level
+40ns earlier. So the card's output has to be settled 40ns before each rising
+edge: it gets `half-period - 40ns` after the previous falling edge to drive the
+next bit.
+
+At 12.5MHz the half-period **is** 40ns, so that budget is exactly zero. This is
+not a theoretical worry. Initialisation at 391kHz worked perfectly and every
+single 12.5MHz transfer failed. 50MHz/16 = 3.125MHz gives a 160ns half-period
+and so 120ns of budget, comfortably past anything a card needs.
+
+The throughput cost is close to nothing, which is the part that makes this an
+easy call: the bottleneck is not the SPI clock but the CPU's polled byte loop,
+about 3.2us per byte against 2.56us for the transfer itself at 3.125MHz. The
+card is already waiting for the 68000.
+
+**What did not work:** sampling on the falling edge instead. It looks like it
+should fix the budget problem -- the value seen at the falling edge is the pin
+as it was at the rising edge, where the card holds it stable -- and on hardware
+it made things worse, stopping initialisation from working at all. Recorded as a
+dead end rather than explained, because the rate fix makes the edge question
+moot.
+
+## A card that stops answering
+
+`R1 = FF` from every command means the card is not driving MISO, which is what
+a **deselected** card looks like. It is worth separating from the other failure
+it resembles: a card interrupted part-way through sending a data block goes on
+driving MISO and ignores commands until that block has been clocked out of it,
+and *that* one shows up as `R1 = 00`, survives CS being deasserted, and survives
+reconfiguring the FPGA -- because the card's own power never went away.
+
+`sdinit` therefore clocks 520 bytes with CS high before CMD0, enough to flush a
+512-byte block plus its token and CRC, at a cost of 13ms once at startup. Error
+paths in `sdread`/`sdwrite` also clock two bytes after releasing CS so a card
+mid-transfer lets go instead of poisoning the next command.
+
+Neither helps against `FF`, which is why the two are documented separately.
