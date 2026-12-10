@@ -510,7 +510,15 @@ exc_handler:
         bsr     puts
         bra     monitor              | monitor resets %sp itself
 
-| Seven-word frame: SR at 8(%sp), PC at 10(%sp), faulted address at 2(%sp).
+| Seven-word frame, confirmed against Figure B-2 of the M68000 Family Programmer's Reference
+| Manual (M68000PM/AD): special status word at 0(%sp), access address at 2(%sp), instruction
+| register at 6(%sp), SR at 8(%sp), PC at 10(%sp).
+|
+| The special status word is worth decoding rather than printing raw. Bit 4 is R/W -- "WRITE = 0,
+| READ = 1" -- and bits 2-0 are the function code, so a bus or address error can say whether the
+| faulting access was a read or a write and which address space it was in. That is the difference
+| between "something went wrong near this address" and "this was a write to supervisor data
+| space", which is most of the way to knowing what did it.
 exc_group0:
         lea     IOBASE, %a6
         lea     msg_bus, %a0
@@ -529,6 +537,20 @@ exc_group0:
         bsr     puts
         move.l  2(%sp), %d0
         bsr     puthex32
+        | Decode the special status word: direction, then the function code.
+        move.w  (%sp), %d1
+        lea     msg_wr, %a0
+        btst    #4, %d1              | R/W: 0 = write, 1 = read
+        beq     g0_dir
+        lea     msg_rd, %a0
+g0_dir:
+        bsr     puts
+        lea     msg_fc, %a0
+        bsr     puts
+        move.w  (%sp), %d0
+        and.w   #7, %d0
+        add.b   #'0', %d0
+        bsr     putc
         move.l  10(%sp), %d1
         bsr     show_op
         lea     crlf, %a0
@@ -741,6 +763,9 @@ msg_exc:      .asciz "\r\nEXCEPTION v="
 msg_bus:      .asciz "\r\nBUS/ADDRESS ERROR v="
 msg_sr:       .asciz " sr="
 msg_op:       .asciz " op="
+msg_wr:       .asciz " on a WRITE"
+msg_rd:       .asciz " on a read"
+msg_fc:       .asciz " fc="
 msg_at:       .asciz " pc="
 msg_addr:     .asciz " addr="
 msg_nostack:  .asciz "SRAM FAIL at the stack -- cannot continue\r\n"

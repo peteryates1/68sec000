@@ -901,12 +901,64 @@ datasheet itself.
 
 | Addendum to the M68000 User's Manual Rev 8 | `M68000UMAD/AD` | `Frequency of Operation f = 0` to 10/16.7/20MHz, i.e. fully static as an AC spec; §2.4's low-power procedure, which stops and restarts the clock on **falling** edges; the runt-clock and clock-stability warnings |
 
-**Missing, and now only one thing:**
+| M68000 Family Programmer's Reference Manual | `M68000PM/AD` | BSR's Long size is "(MC68020, MC68030, MC68040 only)"; MOVEQ's bit 8 must be zero; Figures B-1 and B-2, the exception stack frames |
 
-1. **`M68000PM/AD` -- M68000 Family Programmer's Reference Manual.** Instruction encodings and
-   timings. Everything so far has come from the user's manual and from objdump, which has been
-   enough, but exception-frame and instruction-timing detail would be easier to get right from
-   the primary source.
+**Nothing outstanding.** All four documents the datasheet lists are now to hand.
+
+### Three claims this project made from reasoning, now confirmed from the PRM
+
+Each of these was load-bearing -- a fix or a build-time check was built on it -- and each had been
+derived rather than looked up.
+
+**`61FF` is BSR with a 32-bit displacement, and it is 68020-only.** The BSR entry gives
+
+```
+Attributes:   Size = (Byte, Word, Long*)
+              *(MC68020, MC68030, MC68040 only)
+
+  15 14 13 12 11 10  9  8   7 6 5 4 3 2 1 0
+   0  1  1  0  0  0  0  1     8-BIT DISPLACEMENT
+          32-BIT DISPLACEMENT IF 8-BIT DISPLACEMENT = $FF
+```
+
+So on a 68000 the Long form does not exist and `61FF` is read as an 8-bit displacement of $FF,
+i.e. -1, branching to PC+2-1 -- an odd address, hence an address error. That is exactly the
+failure libgcc's `__umodsi3` produced and the reason `firmware/dos/m68kdiv.c` exists.
+
+**MOVEQ requires bit 8 clear**, so `$7F02` is not a MOVEQ:
+
+```
+  15 14 13 12 | 11 10 9 | 8 |  7..0
+   0  1  1  1 | REGISTER| 0 |  DATA
+```
+
+`$7F02` has bit 8 set, so it is a genuinely illegal instruction -- which is what the
+`v=04 ... op=7F02` report during the DOS_READ hunt actually meant.
+
+**The exception stack frames are what the ROM assumes.** Figure B-1, Group 1 and 2: status
+register at `0(sp)`, program counter at `2(sp)`. Figure B-2, Bus or Address Error: special status
+word at `0(sp)`, access address at `2(sp)`, instruction register at `6(sp)`, status register at
+`8(sp)`, program counter at `10(sp)`. Both match `exc_handler` and `exc_group0` exactly.
+
+### And one capability the PRM handed over
+
+Figure B-2's special status word was being printed nowhere, and it carries R/W in bit 4 -- "WRITE
+= 0, READ = 1" -- plus the function code in bits 2-0. So a bus or address error can say whether
+the faulting access was a read or a write and which address space it was in, which is most of the
+way from "something went wrong near this address" to knowing what did it. `exc_group0` now
+decodes it:
+
+```
+> D 0 FF
+BUS/ADDRESS ERROR v=02 sr=2708 pc=00E002E6 addr=00000000 on a WRITE fc=5 op=FFE8
+
+> G 101
+BUS/ADDRESS ERROR v=03 sr=2700 pc=00E00306 addr=00000101 on a read fc=6 op=4DF9
+```
+
+The first is the vector-table write protection firing: a write, function code 5, supervisor data.
+The second is a jump to an odd address: a read, function code 6, supervisor program -- an
+instruction fetch.
 
 The datasheet PDF itself is deliberately **not** committed: the repository is public and it is a
 Motorola/Freescale copyright document. The facts drawn from it are quoted above with their source
