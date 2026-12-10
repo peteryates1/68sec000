@@ -804,3 +804,39 @@ Both freeze mechanisms are implemented, because they catch different things. Wit
 stops the CPU inside a bus cycle, which is what a watchpoint wants: it stops exactly on the
 offending cycle with the address, data, FC and strobes held. Stopping the clock stops it
 anywhere, including between cycles and during internal execution, which /DTACK cannot reach.
+
+## Documentation: what we have, what is missing, and the order numbers
+
+The MC68SEC000 is long obsolete and the data is genuinely hard to find -- NXP's datasheet URL
+404s and the mirrors block automated fetches -- so the document identities are recorded here
+rather than the search being repeated. The numbers come from the DOCUMENTATION table in the
+datasheet itself.
+
+**Have, and quoted from in these notes:**
+
+| document | number | what it settled |
+|---|---|---|
+| MC68SEC000 Product Brief, 1996 | `MC68SEC000/D` | "Static design allows for stopping the processor clock"; low-power mode "maintaining the internal state of the processor"; 10/16/20MHz grades |
+| M68000 Family User's Manual Rev 8 | `M68000UM/AD` | FC2-0 encodings; the asynchronous bus handshake; §3.9's clock warning and §10's 4MHz minimum, both of which turned out to describe the NMOS parts rather than this one |
+
+**Missing, in the order they would be useful:**
+
+1. **`M68000UMAD/AD` -- "Addendum to M68000 8-/16-/32-Bit Microprocessor Users Manual Revision
+   8".** This is the one that matters. The datasheet explicitly defers to it: "The recommended
+   method for placing the MC68SEC000 into low-power mode is described in..." So it holds the
+   procedure for stopping the clock, including any constraint on which phase to stop in -- the
+   single open question behind the debugger's `clkstop`, which currently parks the clock low on
+   our own judgement rather than on a documented rule.
+2. **MC68SEC000 AC electrical characteristics.** The product brief is eight pages, marked
+   "information on a product under development", and has **no timing table at all**. So there is
+   no documented minimum frequency for this part either way, and nothing confirming that the
+   6.25MHz this board runs at is in spec. It has been entirely reliable across a lot of testing,
+   which is evidence but not a specification.
+3. **`M68000PM/AD` -- M68000 Family Programmer's Reference Manual.** Instruction encodings and
+   timings. Everything so far has come from the user's manual and from objdump, which has been
+   enough, but exception-frame and instruction-timing detail would be easier to get right from
+   the primary source.
+
+The datasheet PDF itself is deliberately **not** committed: the repository is public and it is a
+Motorola/Freescale copyright document. The facts drawn from it are quoted above with their source
+named, which is what the project actually needs.
