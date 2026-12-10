@@ -489,12 +489,23 @@ explicit:
 Verified on the board: stopped for five seconds, bus state byte-identical across samples, and
 the monitor carried on correctly afterwards.
 
-**Do not generalise that to the family.** The M68000 Family User's Manual says in §3.9 that "the
-clock input should not be gated off at any time" and gives a 4 MHz minimum in its AC
-characteristics -- those describe the older NMOS parts. The MC68SEC000 datasheet also does not
-give the *procedure*, deferring to "Addendum to M68000 8-/16-/32-Bit Microprocessor Users Manual,
-M68000 UMAD/AD", which we do not have, so any constraint on which phase to stop in is unknown.
-The clock is therefore always parked **low**, by letting a high phase finish before holding.
+The addendum `M68000UMAD/AD` makes it an AC specification rather than a claim:
+
+```
+Frequency of Operation    f     0   10.0  |  0   16.7  |  0   20.0   MHz
+```
+
+**Minimum zero**, for every speed grade -- which also confirms the 6.25 MHz this board runs the
+CPU at is well in spec. Its §2.4 stops and restarts the clock on **falling** edges, so the clock
+is parked **low** here, by letting a high phase finish before holding. It also warns against
+"runt clocks and spurious glitches"; this design cannot make one, because `cpuClk` is a register
+that only changes at the divider's terminal count, so every pulse is full width by construction.
+
+**Do not generalise any of that to the family.** The M68000 Family User's Manual says in §3.9
+that "the clock input should not be gated off at any time" and gives a 4 MHz minimum -- that
+wording describes the older NMOS parts and was never revised per variant. See
+`docs/board-notes.md` for the two ways this debugger deviates from the documented low-power
+procedure, both deliberate.
 
 **Entry is a serial BREAK**, not an escape byte. The serial loader sends arbitrary binary, so any
 in-band sequence would eventually turn up in a payload; a break holds the line low for longer

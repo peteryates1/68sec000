@@ -25,11 +25,13 @@ Management, and its low-power section says consumption drops to quiescent "while
 internal state of the processor". Verified on the board -- stopped for five seconds, bus state
 byte-identical across samples, and the monitor carried on correctly afterwards.
 
+The addendum M68000UMAD/AD makes it an AC specification: "Frequency of Operation f = 0" to
+10/16.7/20MHz, minimum zero for every speed grade. Its section 2.4 stops and restarts the clock
+on FALLING edges, so the clock is parked low here.
+
 Do NOT generalise that to the family: the M68000 Family User's Manual says in section 3.9 that
-"the clock input should not be gated off at any time" and gives a 4MHz minimum in its AC
-characteristics. Those describe the older NMOS parts. The datasheet also does not give the
-procedure, deferring to an addendum we do not have, so the phase to stop in is unknown -- the
-clock is always parked LOW here for consistency.
+"the clock input should not be gated off at any time" and gives a 4MHz minimum. That wording
+describes the older NMOS parts.
 
 Entry is a serial BREAK rather than an escape byte, because the serial loader sends arbitrary
 binary and any in-band sequence would eventually turn up in a payload. A break holds the line

@@ -793,12 +793,92 @@ the bus state read back byte-identical across two samples several seconds apart,
 half-cycles were then stepped, and after restarting, the monitor read the vector table correctly
 from both `$000000` and `$E00000`. State survives a stopped clock on this chip.
 
-Two caveats stand. The datasheet does **not** give the procedure -- it defers to "Addendum to
-M68000 8-/16-/32-Bit Microprocessor Users Manual, M68000 UMAD/AD", which we do not have -- so
-any constraint on which clock phase to stop in is unknown; the debugger always parks the clock
-low, by letting a high phase finish before holding. And the datasheet is an eight-page product
-brief marked "information on a product under development", with no AC characteristics table at
-all, so it gives no minimum frequency either way.
+### The addendum settles it: f(min) = 0 MHz
+
+`M68000UMAD/AD` turned up, and its Electrical Characteristics table gives the specification the
+product brief omitted:
+
+```
+Frequency of Operation    f     0   10.0  |  0   16.7  |  0   20.0   MHz
+```
+
+**Minimum zero, for every speed grade.** That is fully static operation stated as an AC
+specification rather than as marketing copy, and it also settles a question this project had
+left open: the 6.25MHz the board runs the CPU at is comfortably in spec, where the family
+manual's 4MHz minimum had made it look marginal.
+
+### Parking the clock low was right, and for the documented reason
+
+§2.4 gives the recommended low-power procedure, and both transitions happen on the same clock
+phase:
+
+> "...will stop the processor clock **on the first falling edge** of the system clock after the
+> bus cycle that reads the immediate data of the STOP instruction."
+
+> "Assert the RESTART signal. This will cause the processor's clock to start **on the next
+> falling edge** of the system clock."
+
+So the clock is meant to rest low, which is what the debugger does -- it lets a high phase finish
+before holding. That had been a judgement call made in the absence of the document; it happens to
+match.
+
+The addendum also warns about *how* the clock is gated:
+
+> "be careful that runt clocks and spurious glitches are not presented to the MC68SEC000"
+
+and, for the restart:
+
+> "The system clock must be stable before the RESTART signal is asserted to prevent glitches in
+> the clock. An unstable clock can cause unpredictable results in the MC68SEC000."
+
+This design cannot produce a runt pulse, and that is structural rather than lucky: `cpuClk` is a
+register that only ever changes when the `clk50` divider reaches its terminal count, so every
+pulse is a full width by construction. Gating a clock with a combinational AND -- the obvious
+implementation -- is exactly what produces the runts being warned about.
+
+### The /DTACK timing, now with a number against it
+
+The glue asserts /DTACK once a settling counter reaches 3, i.e. 60ns into the cycle, chosen by
+reasoning about the M9K's one-tick registered read rather than from a specification. The
+addendum's AC table puts a figure on how much margin that leaves:
+
+```
+47   Asynchronous Input Setup Time    5  --  |  5  --  |  5  --   ns
+```
+
+Five nanoseconds, for every speed grade, and the notes to the table confirm /DTACK is one of the
+signals it governs: "If the asynchronous input setup time (#47) requirement is satisfied for
+DTACK, the DTACK asserted to data setup time (#31)..." So /DTACK at 60ns against a 5ns
+requirement, with the CPU sampling it at the end of S4 around 240ns in, is not close to anything.
+
+That also means the debugger's freeze is sound for the same reason: a watchpoint sets `freeze`
+at the settling point, which is hundreds of nanoseconds before the CPU looks at /DTACK, so the
+CPU genuinely stalls on the offending cycle rather than one later.
+
+### Two ways this debugger deviates from the documented method
+
+Both are deliberate and neither has caused trouble, but they should be known.
+
+**It stops the clock at an arbitrary point.** The documented procedure is software-cooperative:
+TRAP into supervisor mode, write to a chosen "low-power address" which external circuitry detects
+from A23-A0, R/W and FC2-FC0 = 101, then execute `STOP`, with the external circuitry counting bus
+cycles and halting the clock after the STOP's immediate-data fetch. The CPU is therefore
+quiescent when the clock stops, and Motorola says that path "will be routinely tested as part of
+the MC68SEC000 test vectors". Stopping wherever the host happens to ask is outside that tested
+path. It has worked every time here -- five seconds stopped, bus state byte-identical across
+samples, correct execution afterwards -- but "works" and "specified" are not the same claim.
+
+**The data bus can float while stopped.** The addendum notes:
+
+> "While the MC68SEC000 is in the low-power mode, all inputs must be driven to VDD or VSS, or
+> have a pull-up or pull-down resistor."
+
+Stopped mid-cycle, something is driving D15-D0 -- the SRAM, the FPGA or the CPU itself. Stopped
+*between* cycles, nothing is. The purpose of that note is current consumption rather than
+correctness: a floating CMOS input sits in its linear region and draws current, which is what
+ruins a 2uA quiescent figure. For a debugger holding the CPU for seconds it does not matter, and
+it is not what the 0.5uA sleep-mode number is being measured against. It would matter if this
+board ever used low-power mode for real, which would want the documented TRAP/STOP path anyway.
 
 Both freeze mechanisms are implemented, because they catch different things. Withholding /DTACK
 stops the CPU inside a bus cycle, which is what a watchpoint wants: it stops exactly on the
@@ -819,20 +899,11 @@ datasheet itself.
 | MC68SEC000 Product Brief, 1996 | `MC68SEC000/D` | "Static design allows for stopping the processor clock"; low-power mode "maintaining the internal state of the processor"; 10/16/20MHz grades |
 | M68000 Family User's Manual Rev 8 | `M68000UM/AD` | FC2-0 encodings; the asynchronous bus handshake; §3.9's clock warning and §10's 4MHz minimum, both of which turned out to describe the NMOS parts rather than this one |
 
-**Missing, in the order they would be useful:**
+| Addendum to the M68000 User's Manual Rev 8 | `M68000UMAD/AD` | `Frequency of Operation f = 0` to 10/16.7/20MHz, i.e. fully static as an AC spec; §2.4's low-power procedure, which stops and restarts the clock on **falling** edges; the runt-clock and clock-stability warnings |
 
-1. **`M68000UMAD/AD` -- "Addendum to M68000 8-/16-/32-Bit Microprocessor Users Manual Revision
-   8".** This is the one that matters. The datasheet explicitly defers to it: "The recommended
-   method for placing the MC68SEC000 into low-power mode is described in..." So it holds the
-   procedure for stopping the clock, including any constraint on which phase to stop in -- the
-   single open question behind the debugger's `clkstop`, which currently parks the clock low on
-   our own judgement rather than on a documented rule.
-2. **MC68SEC000 AC electrical characteristics.** The product brief is eight pages, marked
-   "information on a product under development", and has **no timing table at all**. So there is
-   no documented minimum frequency for this part either way, and nothing confirming that the
-   6.25MHz this board runs at is in spec. It has been entirely reliable across a lot of testing,
-   which is evidence but not a specification.
-3. **`M68000PM/AD` -- M68000 Family Programmer's Reference Manual.** Instruction encodings and
+**Missing, and now only one thing:**
+
+1. **`M68000PM/AD` -- M68000 Family Programmer's Reference Manual.** Instruction encodings and
    timings. Everything so far has come from the user's manual and from objdump, which has been
    enough, but exception-frame and instruction-timing detail would be easier to get right from
    the primary source.
