@@ -135,9 +135,12 @@ def main():
         write_all(fd, data)
         write_all(fd, want.to_bytes(4, "big"))
 
+        # "> " rather than "\r\n> ": the ROM monitor prompts with "> " and the DOS with "A> ",
+        # and matching the common tail means one tool drives both. The DOS implements the same
+        # load command for exactly that reason.
         # Generous: the board is still shifting out the report, and a timeout on its side takes
         # ~7.7s to fire, which is the thing worth waiting for rather than racing.
-        ok, seen = wait_for(fd, b"\r\n> ", 12.0)
+        ok, seen = wait_for(fd, b"> ", 12.0)
         tail = seen.split(b"READY\r\n", 1)[-1].decode("latin-1", "replace").strip()
         print(tail)
         if not ok:
@@ -156,7 +159,7 @@ def main():
             type_line(fd, f"I {addr:X} {len(data):X}{entry}")
             # Writing a megabyte-class image is many sector writes, each of which can take the
             # card up to 250ms of flash programming, so this waits far longer than a load does.
-            ok, seen = wait_for(fd, b"\r\n> ", 60.0)
+            ok, seen = wait_for(fd, b"> ", 60.0)
             tail = seen.decode("latin-1", "replace").strip()
             print(tail.split("\n", 1)[-1] if "\n" in tail else tail)
             if not ok or "installed" not in tail:

@@ -46,3 +46,30 @@ void con_putdec(unsigned long v)
     while (v) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
     while (i--) con_putc(buf[i]);
 }
+
+int con_getc(void)
+{
+    while (!(UART_STAT & UART_RXRDY))
+        ;
+    return UART_DATA;
+}
+
+/* Line input with echo and backspace, for a person at a terminal. Returns the length. */
+int con_gets(char *buf, int max)
+{
+    int n = 0;
+    for (;;) {
+        int c = con_getc();
+        if (c == '\r' || c == '\n') { con_puts("\n"); break; }
+        if (c == 8 || c == 127) {
+            if (n) { n--; con_puts("\b \b"); }
+            continue;
+        }
+        if (c < 32 || n >= max - 1)
+            continue;
+        buf[n++] = (char)c;
+        con_putc((char)c);
+    }
+    buf[n] = 0;
+    return n;
+}

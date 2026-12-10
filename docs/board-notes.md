@@ -647,3 +647,40 @@ One pleasant consequence worth knowing: because `$000000` and `$100000` are the 
 image linked for a zero-based map runs correctly when loaded through the `$1xxxxx` window, and
 its absolute references resolve to the same cells either way. That makes migrating to a
 conventional zero-based memory map a linker-script change rather than a flag day.
+
+## DOS_READ: what is ruled out
+
+Worth recording in detail, because the next person to look at it should not repeat the
+elimination. The symptom is that `DOS_READ` -- the only system call that reaches FatFs -- returns
+a short count, or the right answer, or crashes with a wild PC, **depending on the layout of the
+calling program**. Adding one `puts` to `cat.c` moved it between all three.
+
+Proven correct, each by direct measurement rather than inspection:
+
+1. **Argument passing.** A probe inside the dispatcher printed `a0=00120370 d2=00000100` --
+   precisely the buffer address and count the program passed. The register frame is not skewed.
+2. **The register frame's layout.** Had it been off by one slot, `DOS_PUTC` would read `%d0`
+   where it wants `%d1` and print NULs. It prints the right characters.
+3. **The per-character output path.** Ten characters through ten separate traps emerge as
+   `0123456789`, every run. So neither the trap entry, the dispatcher, `con_putc` nor the UART
+   loses output under rapid syscall traffic.
+4. **The dispatcher itself.** A stubbed `DOS_READ` that `memcpy`s a known string in place of
+   calling FatFs returns the right count and the right bytes, indefinitely.
+5. **The data actually arriving.** After a short-count run, the ROM monitor shows the *complete*
+   `54 65 73 74 20 66 69 6C 65 0A` in the program's buffer. FatFs wrote all ten bytes; the count
+   it returned was what went wrong.
+6. **The bus and memory.** `firmware/dos/sdstress.c` runs 460 passes of memory writes, sector
+   reads and both interleaved, checksumming its own code each time: zero errors.
+
+So what remains is `f_read` executing inside the trap handler. The stack is nowhere near
+exhausted -- roughly 400 bytes deep against 500KB -- and the same `f_read` called from the
+shell's own `type` command works perfectly on the same file in the same session.
+
+Two things make a shared root cause with the long-filename bug likely: both are inside FatFs,
+both are layout-sensitive, and this target has already produced two independent wrong-codegen
+surprises (the bswap rewrite and libgcc's `bsr.l`).
+
+**Untried, in the order I would try them:** build `ff.c` at `-O1` or `-O0` and see whether either
+bug survives -- `-O1` was the optimisation level that produced no misaligned accesses, so it is
+the obvious suspect; then the FPGA bus watchpoint, which is the only instrument that can name a
+writing instruction from outside.

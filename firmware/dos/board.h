@@ -20,6 +20,8 @@
 #define SPI_FAST    0x02    /* 3.125MHz instead of 391kHz */
 
 void con_putc(char c);
+int  con_getc(void);
+int  con_gets(char *buf, int max);
 void con_puts(const char *s);
 void con_puthex8(unsigned char v);
 void con_puthex32(unsigned long v);

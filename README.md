@@ -463,6 +463,79 @@ returned
 7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are **disabled
 because of an open bug**, characterised in `docs/board-notes.md`.
 
+## The DOS
+
+A single-tasking shell that runs programs off the card, built as a **loaded image rather than ROM
+code**. The ROM is 8KB and every change to it costs a Quartus compile; this is a five-second
+round trip. The ROM keeps only the jobs that have to be there: bootstrap, the vector table
+handover, and a monitor to fall back to.
+
+```
+68sec000 DOS
+TRAP #1 installed; ? for help
+
+A> free
+  $000000  vector table, 256 bytes, write-protected
+  $101000  this DOS
+  $120000  programs, 256KB
+  $17F000  monitor variables; stack grows down from $180000
+  card     29818 MB, FAT type 3, cluster 16384 bytes
+A> dir
+  TEST.TXT      10
+  1 file(s), 10 bytes
+A> type test.txt
+Test file
+```
+
+| command | does |
+|---|---|
+| `dir [path]` | list a directory |
+| `type <file>` | print a file |
+| `run <file> [args]` | load a program from the card at `$120000` and call it |
+| `l <addr> <len>` | take a raw image over the serial line |
+| `go [addr] [args]` | call a program already in memory |
+| `free` | memory map |
+| `bye` | back to the ROM monitor |
+
+`l` is there because FatFs is mounted **read-only**, so there is no way to put a program *on* the
+card from the board -- this is how one gets to `$120000` to be run. It speaks exactly the ROM
+monitor's protocol, and because the prompt also ends in `"> "`, `tools/m68kload.py` drives the
+DOS without knowing the difference.
+
+### The system call interface
+
+`TRAP #1`, function in `%d0.w`, arguments in `%d1`/`%d2`/`%a0`, result in `%d0`. The vector CP/M-68K's
+BDOS used -- and it only became possible when RAM moved to zero, because before that the vector
+table was ROM. `firmware/dos/dosabi.h` is shared verbatim between the DOS and its programs.
+
+`syscall.S` saves the whole register set into a frame and hands C a *pointer* to it, so the
+dispatcher reads its arguments out of the frame and writes the result back into the caller's
+saved `%d0`. That makes the entire register set usable as an ABI with nothing special-cased in
+assembly.
+
+`firmware/dosapps/cat.c` is a program for it, and the point is what it does **not** contain: no
+UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes.
+
+### Status: working except file reads
+
+Verified on hardware: the shell, `dir`, `type`, `free`, `bye`, `l` (driven by the host tool),
+`go` with arguments, and the system calls `DOS_PUTC`, `DOS_PUTS`, `DOS_GETS`, `DOS_OPEN`,
+`DOS_SIZE` and `DOS_ARGS`.
+
+**`DOS_READ` is broken** and narrowed a long way, but not fixed. What is *proven correct*:
+
+- the argument passing -- a probe inside the dispatcher printed `a0=00120370 d2=00000100`,
+  exactly what the program passed;
+- the per-character output path -- ten characters through ten separate `TRAP #1` calls come out
+  as `0123456789` every time;
+- the dispatcher and the register frame -- a stubbed `DOS_READ` that copies a known string
+  instead of calling FatFs returns the right count and data reliably.
+
+So the fault is `f_read` **called from inside the trap handler**, and it is layout-sensitive:
+adding an unrelated `puts` to the calling program changes the symptom from a short count to a
+correct read to an address error with a wild PC. That is the same signature as the long-filename
+bug recorded in `docs/board-notes.md`, which suggests one root cause rather than two.
+
 ## Tasks
 
 | task | does |

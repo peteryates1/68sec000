@@ -24,6 +24,10 @@
 //   sbt configFlashM68kGlue       write the module's EPCS so the FPGA configures itself at power-on
 //   sbt cDemo                     build firmware/m68k/chello.c with gcc -m68000, load it and run it
 //   sbt fatTest                   build the FatFs test with gcc, load it and run it
+//   sbt dosImage                  build the DOS
+//   sbt runDos                    build the DOS, load it at $101000 and start it
+//   sbt installDos                build it and write it to the card as the boot image
+//   sbt dosApp                    build firmware/dosapps/cat.c, a program for the DOS
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -79,6 +83,10 @@ lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and 
 lazy val installDemo = taskKey[Unit]("load hello.bin and install it on the SD card as the boot image")
 lazy val cDemo = taskKey[Unit]("build the C demo with gcc -m68000, load it and run it")
 lazy val fatTest = taskKey[Unit]("build the FatFs test, load it into SRAM and run it")
+lazy val dosImage = taskKey[File]("build the DOS")
+lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
+lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
+lazy val dosApp = taskKey[File]("build firmware/dosapps/cat.c into a DOS program")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -355,6 +363,66 @@ fatTest := {
           pfx + "objdump", "fattest.elf"))
   log.info(s"fattest.bin: ${(dir / "fattest.bin").length()} bytes")
   loadAndRun(base, serialPort.value, dir / "fattest.bin", "101000", log)
+}
+
+// Compile a set of .c/.S units in one directory and link them with a given script, then refuse
+// the result if it contains an instruction the 68000 cannot execute. Shared by the DOS and by
+// the programs that run on it, so neither can drift from the flags the other proved.
+def buildM68kC(base: File, dir: File, pfx: String, extraInc: Seq[String], asm: Seq[String],
+               cUnits: Seq[String], ld: String, stem: String, log: Logger): File = {
+  def run(cmd: Seq[String]): Unit = {
+    val rc = Process(cmd, dir) ! ProcessLogger(l => log.info(l), l => log.error(l))
+    if (rc != 0) sys.error(s"${cmd.head} failed (exit $rc) -- is gcc-m68k-linux-gnu installed?")
+  }
+  val cflags = m68kCFlags ++ Seq("-I.") ++ extraInc
+  cUnits.foreach(u => run(Seq(pfx + "gcc") ++ cflags ++
+                          Seq("-Wall", "-c", s"$u.c", "-o", s"${u.replace('/', '_')}.o")))
+  asm.foreach(a => run(Seq(pfx + "as", "-m68000", "-o",
+                           a.split('/').last.replace(".S", "") + "_s.o", a)))
+  val objs = asm.map(a => a.split('/').last.replace(".S", "") + "_s.o") ++
+             cUnits.map(u => u.replace('/', '_') + ".o")
+  run(Seq(pfx + "gcc", "-m68000", "-nostdlib", "-Wl,--no-warn-rwx-segments", "-T", ld,
+          "-o", s"$stem.elf") ++ objs ++ Seq("-lgcc"))
+  run(Seq(pfx + "objcopy", "-O", "binary", s"$stem.elf", s"$stem.bin"))
+  run(Seq("python3", "-I", "-B", (base / "tools" / "check68000.py").getAbsolutePath,
+          pfx + "objdump", s"$stem.elf"))
+  val bin = dir / s"$stem.bin"
+  log.info(s"$stem.bin: ${bin.length()} bytes")
+  bin
+}
+
+// The DOS: shell, TRAP #1 dispatcher and FatFs, built as a loaded image rather than ROM code.
+// The ROM is 8KB and every change to it costs a Quartus compile; this is a five-second round
+// trip. The ROM keeps only the jobs that must be in ROM -- bootstrap, the vector table handover
+// and a monitor to fall back to.
+dosImage := {
+  val base = (ThisBuild / baseDirectory).value
+  buildM68kC(base, base / "firmware" / "dos", m68kPrefix.value, Seq("-Ilib/fatfs"),
+             Seq("cstart.S", "syscall.S"),
+             Seq("dos", "syscall", "con", "sd_spi", "diskio", "minilibc", "m68kdiv",
+                 "lib/fatfs/ff"),
+             "dos.ld", "dos", streams.value.log)
+}
+
+runDos := {
+  val base = (ThisBuild / baseDirectory).value
+  loadAndRun(base, serialPort.value, dosImage.value, "101000", streams.value.log)
+}
+
+installDos := {
+  val base = (ThisBuild / baseDirectory).value
+  loadAndRun(base, serialPort.value, dosImage.value, "101000", streams.value.log,
+             extra = Seq("--install"))
+}
+
+// A program for the DOS: links at $120000 and reaches the outside world only through TRAP #1.
+// It shares cstart.S and minilibc.c with the DOS rather than having copies -- the paths look odd
+// in the object names and that is the price of not duplicating them.
+dosApp := {
+  val base = (ThisBuild / baseDirectory).value
+  buildM68kC(base, base / "firmware" / "dosapps", m68kPrefix.value, Seq("-I../dos"),
+             Seq("../dos/cstart.S", "dosabi.S"), Seq("cat", "../dos/minilibc"),
+             "app.ld", "cat", streams.value.log)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"
