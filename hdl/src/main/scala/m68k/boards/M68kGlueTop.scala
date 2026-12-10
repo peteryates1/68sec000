@@ -152,10 +152,33 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // The 68000 needs the duty cycle, not just the frequency. Deliberately slow: a 68000 bus
     // cycle is 4 CPU clocks = 640ns here, which is 32 clk50 ticks, so nothing downstream is
     // remotely tight and the first thing to get right is correctness.
+    // Driven by the debugger further down. Stopping the CPU's clock is explicitly sanctioned by
+    // the MC68SEC000 datasheet -- "Static design allows for stopping the processor clock", and
+    // the low-power section adds that state is kept: "power consumption is reduced to its
+    // quiescent value while maintaining the internal state of the processor". That is specific
+    // to this part: the M68000 family user's manual says in section 3.9 that the clock "should
+    // not be gated off at any time", and its AC characteristics give a 4MHz minimum, both of
+    // which describe the older NMOS parts.
+    //
+    // The datasheet does not give the procedure -- it defers to "Addendum to M68000 8-/16-/32-
+    // Bit Microprocessor Users Manual, M68000 UMAD/AD", which we do not have -- so any
+    // constraint on WHICH phase to stop in is unknown. The clock is therefore always parked
+    // LOW, by letting a high phase finish before holding, so that whatever the rule turns out
+    // to be the behaviour is at least consistent and documented.
+    val clkStop  = Reg(Bool()) init False
+    val clkSteps = Reg(UInt(16 bits)) init 0
+
     val clkDiv    = Reg(UInt(2 bits)) init 0
     val cpuClkReg = Reg(Bool()) init False
     clkDiv := clkDiv + 1
-    when(clkDiv === 3) { cpuClkReg := !cpuClkReg }
+    when(clkDiv === 3) {
+      // `|| cpuClkReg` is what parks it low: a stop requested while the clock is high still
+      // allows that one toggle, so it comes to rest in the low phase and never mid-high.
+      when(!clkStop || clkSteps =/= 0 || cpuClkReg) {
+        cpuClkReg := !cpuClkReg
+        when(clkStop && clkSteps =/= 0) { clkSteps := clkSteps - 1 }
+      }
+    }
     io.cpuClk := cpuClkReg
 
     // ---- power-on reset: /RESET and /HALT together for ~168ms ----
@@ -521,6 +544,8 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val CMD_WATCH = 0x77  // 'w'  + 7 bytes: addr[3], mask[3], flags
     val CMD_TRACE = 0x74  // 't'  -> 2 bytes count then 256 records
     val CMD_EXIT  = 0x78  // 'x'  hand the UART back to the CPU
+    val CMD_CSTOP = 0x63  // 'c'  stop the CPU clock outright, parked low
+    val CMD_CSTEP = 0x43  // 'C'  + 2 bytes: advance that many clock half-cycles, then stop
 
     val dbgCmd   = Reg(Bits(8 bits)) init 0
     val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 7)
@@ -541,6 +566,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     argCount := 0
     when(dbgRxByte === B(CMD_STEPN, 8 bits)) { argCount := 2 }
     when(dbgRxByte === B(CMD_WATCH, 8 bits)) { argCount := 7 }
+    when(dbgRxByte === B(CMD_CSTEP, 8 bits)) { argCount := 2 }
 
     when(dbgRxValid) {
       when(dbgNeed =/= 0) {
@@ -563,7 +589,11 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
       switch(dbgCmd) {
         is(B(CMD_IDENT, 8 bits)) { dbgSend := 8 }
         is(B(CMD_HALT,  8 bits)) { freeze := True;  stepLeft := 0 }
-        is(B(CMD_RUN,   8 bits)) { freeze := False; stepLeft := 0 }
+        is(B(CMD_RUN,   8 bits)) { freeze := False; stepLeft := 0
+                                   clkStop := False; clkSteps := 0 }
+        is(B(CMD_CSTOP, 8 bits)) { clkStop := True;  clkSteps := 0 }
+        is(B(CMD_CSTEP, 8 bits)) { clkStop := True
+                                   clkSteps := (dbgArgs(0) ## dbgArgs(1)).asUInt }
         is(B(CMD_STEP,  8 bits)) { freeze := True;  stepLeft := 1 }
         is(B(CMD_STEPN, 8 bits)) { freeze := True
                                    stepLeft := (dbgArgs(0) ## dbgArgs(1)).asUInt }
@@ -616,7 +646,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         when(dbgSent === 4) { dbgByte := io.cpuA(7 downto 0).asBits }
         when(dbgSent === 5) { dbgByte := io.cpuD(15 downto 8) }
         when(dbgSent === 6) { dbgByte := io.cpuD(7 downto 0) }
-        when(dbgSent === 7) { dbgByte := B(0, 5 bits) ## waitCount.asBits }
+        when(dbgSent === 7) { dbgByte := B(0, 3 bits) ## clkStop ## cpuClkReg ## waitCount.asBits }
         when(dbgSent === 8) { dbgByte := trCount(15 downto 8).asBits }
         when(dbgSent === 9) { dbgByte := trCount(7 downto 0).asBits }
       }

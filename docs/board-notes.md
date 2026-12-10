@@ -761,19 +761,46 @@ two BufferCC stages behind it, is true for about 20 ticks of clk50.
 acknowledgement, because the send is gated on `dbgMode` and the host then sees the detach fail.
 The exit is deferred until the last byte has drained.
 
-## Why /DTACK and not the clock
+## Stopping the clock IS allowed on this part -- and the family manual will tell you otherwise
 
-Worth recording because the obvious approach is wrong and the documentation is explicit. From the
-M68000 Family User's Manual, §3.9 CLOCK (CLK):
+This one is a trap, because the two documents disagree and the more general one is the one you
+reach for first.
+
+The **M68000 Family User's Manual**, §3.9 CLOCK (CLK), says:
 
 > "The clock input should not be gated off at any time, and the clock signal must conform to
 > minimum and maximum pulse-width times listed in Section 10 Electrical Characteristics."
 
-And §10 gives `Frequency of Operation` as 4.0-8.0, 4.0-10.0, 4.0-12.5, 8.0-16.7 and 8.0-20.0 MHz
-across the speed grades -- a **non-zero minimum**, so the part is not specified for a stopped
-clock. The 68SEC000 is reportedly fully static (Wikipedia, citing an unseen source; NXP's
-datasheet URL 404s and the mirrors are blocked), but nothing in a primary source was found to
-confirm it, so the design does not depend on it.
+and §10 gives `Frequency of Operation` as 4.0-8.0, 4.0-10.0, 4.0-12.5, 8.0-16.7 and 8.0-20.0 MHz
+across the speed grades -- a non-zero minimum. Taken alone, that rules out clock-stepping, and
+this project believed it for a while.
 
-Withholding /DTACK is in-spec, documented, and better anyway: the CPU stalls mid-cycle with the
-address, data, FC and strobes held stable, so the state is there to be read.
+The **MC68SEC000 datasheet** says the opposite for this part, under Power Management:
+
+> "Static design allows for stopping the processor clock"
+
+and in LOW-POWER MODE:
+
+> "The MC68SEC000 provides static low-power operation. While in low-power mode, power consumption
+> is reduced to its quiescent value while maintaining the internal state of the processor."
+
+The family manual's wording describes the older NMOS parts and was not revised per-variant. The
+lesson is to check the **part** datasheet before concluding something is out of spec from the
+family manual -- the reverse of the usual instinct, which is to trust the thicker document.
+
+**Measured on this board**, which is better than either: the clock was stopped for five seconds,
+the bus state read back byte-identical across two samples several seconds apart, single clock
+half-cycles were then stepped, and after restarting, the monitor read the vector table correctly
+from both `$000000` and `$E00000`. State survives a stopped clock on this chip.
+
+Two caveats stand. The datasheet does **not** give the procedure -- it defers to "Addendum to
+M68000 8-/16-/32-Bit Microprocessor Users Manual, M68000 UMAD/AD", which we do not have -- so
+any constraint on which clock phase to stop in is unknown; the debugger always parks the clock
+low, by letting a high phase finish before holding. And the datasheet is an eight-page product
+brief marked "information on a product under development", with no AC characteristics table at
+all, so it gives no minimum frequency either way.
+
+Both freeze mechanisms are implemented, because they catch different things. Withholding /DTACK
+stops the CPU inside a bus cycle, which is what a watchpoint wants: it stops exactly on the
+offending cycle with the address, data, FC and strobes held. Stopping the clock stops it
+anywhere, including between cycles and during internal execution, which /DTACK cannot reach.

@@ -12,11 +12,24 @@ makes it the right place for this: it can stop the CPU between cycles, watch eve
 touches and keep a history, none of which the CPU can be asked to do about itself -- and all of
 which keep working when the CPU is wedged.
 
-Stopping is done by withholding /DTACK, not by gating the clock. The 68000 inserts wait states
-for as long as /DTACK is absent, so the CPU freezes inside the cycle it has already started with
-the address, data, FC and strobes still on the bus. Gating the clock would be out of spec: the
-M68000 user's manual says in section 3.9 that "the clock input should not be gated off at any
-time", and the AC characteristics specify a 4MHz minimum.
+There are two ways to freeze the CPU, and both are implemented.
+
+Withholding /DTACK stalls it inside a bus cycle: the 68000 inserts wait states for as long as
+/DTACK is absent, so it stops with the address, data, FC and strobes still on the bus. This is
+the right default -- it stops exactly on the cycle a watchpoint matched.
+
+Stopping the clock stalls it anywhere, including between bus cycles and during internal
+execution, which /DTACK cannot reach. That is specific to this part and documented: the
+MC68SEC000 datasheet lists "Static design allows for stopping the processor clock" under Power
+Management, and its low-power section says consumption drops to quiescent "while maintaining the
+internal state of the processor". Verified on the board -- stopped for five seconds, bus state
+byte-identical across samples, and the monitor carried on correctly afterwards.
+
+Do NOT generalise that to the family: the M68000 Family User's Manual says in section 3.9 that
+"the clock input should not be gated off at any time" and gives a 4MHz minimum in its AC
+characteristics. Those describe the older NMOS parts. The datasheet also does not give the
+procedure, deferring to an addendum we do not have, so the phase to stop in is unknown -- the
+clock is always parked LOW here for consistency.
 
 Entry is a serial BREAK rather than an escape byte, because the serial loader sends arbitrary
 binary and any in-band sequence would eventually turn up in a payload. A break holds the line
@@ -80,20 +93,26 @@ def show_state(fd):
     if len(r) != 10:
         sys.exit(f"state: short reply {r!r}")
     flags, fc = r[0], r[1] & 7
+    # Two independent ways to be frozen: /DTACK withheld (stalls inside a bus cycle) or the
+    # clock stopped (stalls anywhere, including between cycles). Either makes the bus a genuine
+    # snapshot, so both have to be considered before warning that it is not one.
+    frozen = bool(flags & 0x10) or bool(r[7] & 0x10)
     addr = (r[2] << 16) | (r[3] << 8) | r[4]
     data = (r[5] << 8) | r[6]
     wait = r[7] & 7
     traced = (r[8] << 8) | r[9]
     # A running CPU's bus changes while these ten bytes are being read one at a time, so the
     # fields below are only coherent when frozen. Say so rather than printing a blend.
-    print(f"  {'FROZEN' if flags & 0x10 else 'running (fields below are a moving bus, not a snapshot)'}"
+    print(f"  {'FROZEN' if frozen else 'running (fields below are a moving bus, not a snapshot)'}"
           f"  cycle={'active' if flags & 0x01 else 'idle'}"
           f"  {'read' if flags & 0x08 else 'WRITE'}"
           f"  /UDS={'1' if flags & 0x04 else '0'}"
           f"  /LDS={'1' if flags & 0x02 else '0'}")
+    clk = "STOPPED" if r[7] & 0x10 else "running"
+    lvl = "high" if r[7] & 0x08 else "low"
     print(f"  A=${addr:06X}  D=${data:04X}  FC={fc:03b} ({FC.get(fc, '?')})"
-          f"  settle={wait}  cycles traced={traced}")
-    return flags & 0x10
+          f"  settle={wait}  clock={clk} ({lvl})  cycles traced={traced}")
+    return frozen
 
 
 def disassembly(elfs, objdump):
@@ -171,8 +190,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["ident", "state", "halt", "run", "step", "watch",
-                                    "trace", "catch", "detach"])
-    ap.add_argument("arg", nargs="?", help="step count, or watch/catch address in hex")
+                                    "trace", "catch", "detach", "clkstop", "clkstep"])
+    ap.add_argument("arg", nargs="?",
+                    help="step count, clock half-cycle count, or watch/catch address in hex")
     ap.add_argument("--port", default="/dev/ttyUSB0")
     ap.add_argument("--mask", default="FFFFFF", help="hex address mask, default exact match")
     ap.add_argument("--write", action="store_true", help="watch writes")
@@ -211,6 +231,16 @@ def main():
                       args.write or not args.read, args.read)
         elif args.cmd == "trace":
             show_trace(fd, args.elf, args.objdump, args.limit)
+        elif args.cmd == "clkstop":
+            # Sanctioned by the MC68SEC000 datasheet: "Static design allows for stopping the
+            # processor clock", and low-power mode keeps "the internal state of the processor".
+            # Unlike withholding /DTACK this freezes the CPU even when no bus cycle is in
+            # progress, so it catches internal execution too.
+            ack(fd, b"c", "clkstop"); show_state(fd)
+        elif args.cmd == "clkstep":
+            n = int(args.arg or "1")
+            ack(fd, bytes([ord("C"), (n >> 8) & 0xFF, n & 0xFF]), "clkstep")
+            show_state(fd)
         elif args.cmd == "detach":
             ack(fd, b"x", "detach"); print("  UART handed back to the CPU")
         elif args.cmd == "catch":
@@ -225,7 +255,7 @@ def main():
             hit = False
             while time.monotonic() < deadline:
                 r = command(fd, b"g", 10, timeout=1.0)
-                if len(r) == 10 and r[0] & 0x10:
+                if len(r) == 10 and (r[0] & 0x10 or r[7] & 0x10):
                     hit = True
                     break
                 time.sleep(0.05)

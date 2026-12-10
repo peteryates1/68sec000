@@ -471,13 +471,30 @@ touches and keep a history -- none of which the CPU can be asked to do about its
 which keep working when the CPU is wedged. That last point is what motivated it, after a string
 of bugs where every software probe added moved the symptom.
 
-**Stopping is done by withholding `/DTACK`, not by gating the clock.** The 68000 inserts wait
-states for as long as `/DTACK` is absent, so the CPU freezes *inside* the cycle it has already
-started, with the address, data, `FC` and strobes all still on the bus. Gating the clock would be
-out of spec: the M68000 user's manual says in §3.9 that "the clock input should not be gated off
-at any time", and the AC characteristics specify a **4 MHz minimum**, not DC. (The 68SEC000 is
-reportedly fully static, but NXP's datasheet URL 404s and the family manual says otherwise, so
-the design does not rely on it.)
+**There are two ways to freeze the CPU, and both are implemented.**
+
+*Withholding `/DTACK`* stalls it inside a bus cycle -- the 68000 inserts wait states for as long
+as `/DTACK` is absent -- so it stops with the address, data, `FC` and strobes still on the bus.
+That is the default, because it stops exactly on the cycle a watchpoint matched.
+
+*Stopping the clock* stalls it anywhere, including between bus cycles and during internal
+execution, which `/DTACK` cannot reach. This is specific to this part and the datasheet is
+explicit:
+
+> • Power Management — "**Static design allows for stopping the processor clock**"
+>
+> LOW-POWER MODE — "power consumption is reduced to its quiescent value **while maintaining the
+> internal state of the processor**"
+
+Verified on the board: stopped for five seconds, bus state byte-identical across samples, and
+the monitor carried on correctly afterwards.
+
+**Do not generalise that to the family.** The M68000 Family User's Manual says in §3.9 that "the
+clock input should not be gated off at any time" and gives a 4 MHz minimum in its AC
+characteristics -- those describe the older NMOS parts. The MC68SEC000 datasheet also does not
+give the *procedure*, deferring to "Addendum to M68000 8-/16-/32-Bit Microprocessor Users Manual,
+M68000 UMAD/AD", which we do not have, so any constraint on which phase to stop in is unknown.
+The clock is therefore always parked **low**, by letting a high phase finish before holding.
 
 **Entry is a serial BREAK**, not an escape byte. The serial loader sends arbitrary binary, so any
 in-band sequence would eventually turn up in a payload; a break holds the line low for longer
@@ -487,6 +504,7 @@ hands it back.
 
 ```
 tools/busdbg.py state | halt | run | step [n] | trace | detach
+tools/busdbg.py clkstop | clkstep [n]
 tools/busdbg.py watch 110002 --write
 tools/busdbg.py catch 110002 --write --elf firmware/dos/dos.elf
 ```
@@ -519,8 +537,8 @@ alone.
 ### Cost and limits
 
 746 logic elements (12% of the device), 29% of M9K for a 256-cycle ring, and 5.9 ns of setup
-slack at 50 MHz. Granularity is **bus cycles, not clocks**, so a long instruction's internal
-computation is not stepped and register-only operations are invisible. It also does not read
+slack at 50 MHz. Watchpoint granularity is **bus cycles**, so register-only operations are invisible to them --
+though `clkstep` does step the clock itself, which reaches internal execution. It also does not read
 memory: that would mean driving the address bus, so `cpuA` would have to become bidirectional --
 real contention risk on this board -- and the monitor reads memory perfectly well while the CPU
 runs.
