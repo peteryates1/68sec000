@@ -444,7 +444,7 @@ sd_args:
         bsr     parsehex
         tst.w   %d1
         beq     sa_bad
-        cmp.l   #SRAMBASE, %d0
+        cmp.l   #USERBASE, %d0
         bcs     sa_bad
         cmp.l   #0x17FE00, %d0       | 512 bytes must fit below the stack
         bhi     sa_bad
@@ -543,8 +543,8 @@ bootsd:
         beq     bs_badhdr
         cmp.l   #0x80000, %d5                | nothing legitimate is bigger than the SRAM
         bhi     bs_badhdr
-        cmp.l   #SRAMBASE, %d6
-        bcs     bs_badhdr
+        cmp.l   #USERBASE, %d6
+        bcs     bs_badhdr            | below the user area, i.e. over the vector table
         | Round the length up to whole sectors and check THAT, not the length: the final sector
         | read writes a full 512 bytes whether the image needs them or not, and those bytes must
         | not land on the header still sitting in SDBUF.
@@ -658,7 +658,7 @@ cmd_i:
         move.l  %d0, %d5                     | length
         tst.l   %d5
         beq     cmd_err
-        cmp.l   #SRAMBASE, %d6
+        cmp.l   #USERBASE, %d6
         bcs     ci_range
         move.l  %d6, %d0
         add.l   %d5, %d0

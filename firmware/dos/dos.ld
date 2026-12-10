@@ -1,4 +1,4 @@
-/* C images for this board, linked at the base of the SRAM.
+/* C images for this board, linked just above the exception vector table.
  *
  * Unlike ram.ld (which only ever had to place .text for hand-written assembly) this carries
  * .data and .bss, because C needs them. .bss is NOBITS so objcopy -O binary drops it from the
@@ -12,7 +12,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-  . = 0x100000;
+  . = 0x101000;
 
   .text : {
     *(.text)

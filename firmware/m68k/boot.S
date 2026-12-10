@@ -8,8 +8,9 @@
 | failure is a clear message rather than a crash inside puts.
 |
 | Memory map (see M68kGlueTop):
-|   $000000  this ROM, 8KB, read-only. Vector table at the bottom.
-|   $100000  SRAM, 512KB.
+|   $000000  this ROM until the remap below, then SRAM -- a writable vector table
+|   $E00000  this ROM, 8KB, read-only, always visible. Vector table at the bottom.
+|   $100000  SRAM, 512KB. Also visible at $000000 after the remap: the same cells.
 |   $F00001  UART data, $F00003 UART status. Odd addresses, so move.b uses /LDS and D7-D0.
 |
 | SRAM is carved up as: $100000-$17EFFC testable, $17F000 variables, stack growing down from
@@ -30,8 +31,18 @@
         .equ    SPICTL,   9          | bit 0 = select the card, bit 1 = 12.5MHz instead of 391kHz
         .equ    SPIBUSY,  0
         .equ    SPICD,    1
+        .equ    MAPCTL,   11         | bit 0 = RAM at zero, bit 1 = allow writes below $400
+        .equ    MAP_RAMZERO, 1
+
+        .equ    ROMBASE,  0xE00000   | where this ROM is linked and actually executes
 
         .equ    SRAMBASE, 0x100000
+        .equ    VECBASE,  SRAMBASE          | the 256-byte exception vector table. These are the
+                                            | SAME CELLS as $000000 after the remap, which is why
+                                            | nothing loaded may be placed here.
+        .equ    USERBASE, SRAMBASE+0x1000   | lowest address a loaded image may use. 4KB rather
+                                            | than 256 bytes, so there is room for system
+                                            | variables below it later.
         .equ    SRAMTOP,  0x180000   | initial SSP; stack grows down from here
         .equ    VARS,     0x17F000
         .equ    TESTEND,  0x17F000   | test SRAMBASE .. TESTEND-4
@@ -116,7 +127,27 @@ stack_ok:
         | whatever the chip came up with. Clearing it here means that skipping the SD boot cannot
         | leave R or W believing a card is initialised when it is not.
         clr.b   SDTYPE
+        move.l  #SRAMBASE, %d0       | boot pass: the whole chip, before the vectors go in
         bsr     sramtest
+
+| ---- hand the vector table over to RAM ----
+| The 68000 has no VBR, so whatever sits at $000000 owns every exception, TRAP and interrupt
+| vector. Copying this ROM's table into RAM and then remapping gives loaded code a writable one,
+| while every vector it has not hooked still points into this ROM -- so the monitor remains the
+| floor you cannot fall through, which was the point of putting it here.
+|
+| The copy goes to the $100000 alias rather than to $000000, because $000000 is still read-only
+| ROM at this moment. They are the same cells, so after the remap the table is simply there.
+| It has to happen after sramtest, which fills all of the SRAM with its own addresses.
+        lea     ROMBASE, %a0
+        lea     SRAMBASE, %a1
+        move.w  #63, %d7             | 64 vectors, copied as longs
+vec_copy:
+        move.l  (%a0)+, (%a1)+
+        dbra    %d7, vec_copy
+        move.b  #MAP_RAMZERO, MAPCTL(%a6)
+        lea     msg_ramzero, %a0
+        bsr     puts
 
 | Try the card, unless someone is already typing. A character waiting in the UART means "give me
 | the monitor" -- which is the recovery path for a boot image that runs but misbehaves, since a
@@ -175,6 +206,7 @@ cmd_help:
         bra     monitor
 
 cmd_t:
+        move.l  #USERBASE, %d0       | skip the vector table, which is live now
         bsr     sramtest
         bra     monitor
 
@@ -284,8 +316,8 @@ cmd_l:
         move.l  %d0, %d5             | length
         tst.l   %d5
         beq     cmd_err
-        cmp.l   #SRAMBASE, %d6
-        bcs     l_range              | below the SRAM
+        cmp.l   #USERBASE, %d6
+        bcs     l_range              | below the SRAM, or over the vector table
         move.l  %d6, %d0
         add.l   %d5, %d0
         cmp.l   #TESTEND, %d0
@@ -351,16 +383,20 @@ l_range:
 | DATA lines (the value read back differs) and stuck or shorted ADDRESS lines (two locations
 | would otherwise alias and hold the same value). A plain pattern test cannot do the second.
 | ---------------------------------------------------------------------------
+| %d0 in: where to start. The boot pass covers the whole chip because it runs BEFORE the vector
+| table is copied into RAM; the T command starts at USERBASE instead, so rerunning it from the
+| monitor cannot wipe the vectors the board is now relying on.
 sramtest:
+        move.l  %d0, %d1             | %d1 holds the start across both passes
         lea     msg_testing, %a0
         bsr     puts
-        lea     SRAMBASE, %a2
+        move.l  %d1, %a2
 st_fill:
         move.l  %a2, (%a2)
         addq.l  #4, %a2
         cmpa.l  #TESTEND, %a2
         blt     st_fill
-        lea     SRAMBASE, %a2
+        move.l  %d1, %a2
 st_check:
         move.l  (%a2), %d0
         cmp.l   %a2, %d0
@@ -439,7 +475,12 @@ show_op:
         btst    #0, %d1
         bne     so_done              | odd PC: dereferencing it would fault
         cmp.l   #0x180000, %d1
-        bcc     so_done              | past the SRAM: nothing worth reading
+        bcs     so_read              | in RAM (or ROM before the remap)
+        cmp.l   #ROMBASE, %d1
+        bcs     so_done              | unmapped: nothing worth reading
+        cmp.l   #ROMBASE+0x2000, %d1
+        bcc     so_done
+so_read:
         lea     msg_op, %a0
         bsr     puts
         move.l  %d1, %a0
@@ -703,6 +744,7 @@ msg_op:       .asciz " op="
 msg_at:       .asciz " pc="
 msg_addr:     .asciz " addr="
 msg_nostack:  .asciz "SRAM FAIL at the stack -- cannot continue\r\n"
+msg_ramzero:  .asciz "vector table in ram; rom at E00000\r\n"
 msg_ready:    .asciz "READY\r\n"
 msg_loaded:   .asciz "loaded "
 msg_bytesat:  .asciz " bytes at "
@@ -711,7 +753,7 @@ msg_sum:      .asciz " sum "
 msg_sumok:    .asciz " ok\r\n"
 msg_sumbad:   .asciz " MISMATCH -- host said "
 msg_tmo:      .asciz "\r\ntimeout, transfer abandoned\r\n"
-msg_range:    .asciz "range: the image must fit inside 100000..17F000\r\n"
+msg_range:    .asciz "range: the image must fit inside 101000..17F000\r\n"
 
 banner:
         .ascii  "\r\n"

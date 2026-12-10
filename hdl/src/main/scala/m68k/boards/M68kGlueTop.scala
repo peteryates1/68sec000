@@ -16,14 +16,39 @@ import spinal.lib.com.uart._
 // slot, which is deliberate: it costs nothing, and a monitor that accidentally reads $0F0000
 // gets ROM rather than a hang.
 //
-//   $000000  boot ROM, 8KB, read-only. The 68000's reset sequence reads its initial SSP from
-//            $000000 and its initial PC from $000004, so something must answer here first.
+//   $000000  boot ROM before the remap, SRAM after it -- see "remapping" below
 //   $100000  SRAM, 512KB. CPU A1-A18 already reach the IS61WV25616's A0-A17 on the PCB.
+//   $E00000  boot ROM, 8KB, read-only, ALWAYS visible and where ROM code actually executes
 //   $F00001  UART data    (read: received byte; write: transmit byte)
 //   $F00003  UART status  (bit 0 = RX ready, bit 1 = TX busy)
 //   $F00005  SPI data     (write: start a transfer; read: what came back from the last one)
 //   $F00007  SPI status   (bit 0 = busy, bit 1 = card-detect pin level)
 //   $F00009  SPI control  (bit 0 = select the card, bit 1 = fast clock)
+//   $F0000B  map control  (bit 0 = RAM at zero, bit 1 = allow writes below $400)
+//
+// ---- remapping, and why ----
+//
+// The 68000 has no VBR: the exception vector table is permanently at $000000. So whatever lives
+// at zero owns every exception, every TRAP and every interrupt vector. With ROM there, loaded
+// code can only get at them through some indirection the ROM provides -- which freezes a ROM ABI
+// and still cannot hand over the reset vector. Putting RAM at zero instead is what real 68000
+// machines did, for exactly this reason: the Amiga's ROM overlay, the ST's first-fetches trick,
+// the Mac's VIA overlay bit.
+//
+// The CPU needs ROM at zero for precisely eight bytes -- the initial SSP at $000000 and the
+// initial PC at $000004. The trick that makes the handover safe is that the ROM is linked at
+// $E00000 and its reset vector points there, so ROM code never executes from region 0 at all
+// and flipping the map cannot pull the ground out from under the code doing the flipping.
+//
+// SRAM stays visible at $100000 as well as at $000000, and that alias is load-bearing twice
+// over. It lets the ROM populate the vector table before the flip, when $000000 is still
+// read-only ROM; and because it is not region 0 it is exempt from the write protection below,
+// so installing a vector is an ordinary write to $100000 + n while a null pointer writing to
+// $000000 + n is trapped.
+//
+// A hardware reset clears the remap, so a power cycle always comes up with ROM at zero and the
+// monitor reachable. That is deliberate: it is what keeps the board unbrickable.
+
 //
 // All of them sit at ODD addresses so that a `move.b` asserts /LDS and lands on D7-D0 -- the
 // conventional place for an 8-bit peripheral on a 16-bit 68k bus. Reads replicate the byte into
@@ -118,7 +143,6 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
 
   val core = new ClockingArea(coreClock) {
     io.cpuMode  := True  // 16-bit data bus; sampled at reset, so constant is the safe choice
-    io.cpuBerrN := True  // every cycle is terminated with /DTACK instead -- see dtack below
     io.cpuAvecN := True
     io.cpuIplN  := B"111"
     io.cpuBrN   := True  // no other bus master
@@ -154,6 +178,13 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // phase-aligned to clk50 edges either, and BufferCC costs two flip-flops. The address is
     // sampled combinationally: the 68000 drives it a full clock before /AS falls, and /AS has
     // then been through two more stages here, so it has been stable for well over 100ns.
+    // ---- map control ----
+    // Both default to the safe state at reset: ROM at zero so the CPU can find its vectors, and
+    // writes below $400 refused so a stray pointer cannot quietly eat the vector table the
+    // moment RAM appears there.
+    val ramAtZero = Reg(Bool()) init False
+    val vecOpen   = Reg(Bool()) init False
+
     val asN  = BufferCC(io.cpuAsN,  init = True)
     val udsN = BufferCC(io.cpuUdsN, init = True)
     val ldsN = BufferCC(io.cpuLdsN, init = True)
@@ -161,8 +192,9 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
 
     val cycleActive = !asN
     val region      = io.cpuA(23 downto 20)
-    val isRom       = cycleActive && region === 0x0
-    val isSram      = cycleActive && region === 0x1
+    val lowRegion   = region === 0x0
+    val isRom       = cycleActive && (region === 0xE || (lowRegion && !ramAtZero))
+    val isSram      = cycleActive && (region === 0x1 || (lowRegion && ramAtZero))
     val isIo        = cycleActive && region === 0xF
 
     // /DTACK after a fixed settling count rather than per-region: the slowest responder is the
@@ -177,21 +209,39 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     }
     val ready = waitCount >= 3
 
+    // ---- vector table write protection ----
+    // With RAM at zero, a null or wild pointer writes over the vector table and the damage shows
+    // up at the next exception, or at the next reset, a long way from the cause. One comparator
+    // turns that into a bus error that names the address instead.
+    //
+    // Only region 0 is protected, which is what makes it usable: the same cells are reachable at
+    // $100000, so installing a vector is an ordinary write there and needs no ceremony, while
+    // `*(long *)0 = x` is caught. `vecOpen` exists for code that would rather write at zero
+    // directly.
+    val vecWrite = cycleActive && !rwN && lowRegion && ramAtZero && !vecOpen &&
+                   io.cpuA < U(0x400, 24 bits)
+
     // Unmapped addresses are acknowledged too, rather than left to time out into /BERR. With no
     // bus-error handler in the firmware yet, a hang is harder to diagnose than a read of $FFFF,
-    // and this way a mistyped monitor address cannot wedge the board.
-    io.cpuDtackN := !(cycleActive && ready)
+    // and this way a mistyped monitor address cannot wedge the board. A protected write is the
+    // one case that is deliberately NOT acknowledged: /BERR goes out instead, and /DTACK is
+    // withheld so the CPU takes the bus error rather than seeing both at once.
+    io.cpuDtackN := !(cycleActive && ready && !vecWrite)
+    io.cpuBerrN  := !(vecWrite && ready)
 
     // ---- SRAM strobes ----
     // CE# on /AS, but the write strobe on /UDS//LDS, which is the point of the 68000 asserting
     // the data strobes a clock later than /AS on a write: data is valid by then. The IS61WV25616
     // latches on the rising edge of WE#, which happens when the data strobes release at S7,
     // while the CPU is still driving data.
-    io.sramCeN := !isSram
-    io.sramOeN := !(isSram && rwN)
-    io.sramWeN := !(isSram && !rwN && (!udsN || !ldsN))
-    io.sramUbN := !(isSram && !udsN)
-    io.sramLbN := !(isSram && !ldsN)
+    // A protected write must not reach the chip, or the bus error would report a fault that had
+    // already happened.
+    val sramActive = isSram && !vecWrite
+    io.sramCeN := !sramActive
+    io.sramOeN := !(sramActive && rwN)
+    io.sramWeN := !(sramActive && !rwN && (!udsN || !ldsN))
+    io.sramUbN := !(sramActive && !udsN)
+    io.sramLbN := !(sramActive && !ldsN)
 
     // ---- boot ROM: 4096 x 16 in M9K ----
     // readSync, not readAsync, and that is the whole reason it fits: measured on this device, a
@@ -336,6 +386,10 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
           spiCsOn := io.cpuD(0)
           spiFast := io.cpuD(1)
         }
+        when(ioReg === 5) {
+          ramAtZero := io.cpuD(0)
+          vecOpen   := io.cpuD(1)
+        }
       }
     }
     // After the consume above, so a byte arriving in the same tick as a read is kept rather than
@@ -419,6 +473,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
       is(1) { readByte := uartStatus }
       is(2) { readByte := spiRx }
       is(3) { readByte := spiStatus }
+      is(5) { readByte := B(0, 6 bits) ## vecOpen ## ramAtZero }
     }
 
     val readData = Bits(16 bits)

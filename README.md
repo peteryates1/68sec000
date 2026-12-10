@@ -288,12 +288,13 @@ Exceptions are reported rather than silent -- `EXCEPTION sr=2700 pc=00100000`
 -- and return to the prompt, with separate handlers for the seven-word bus and
 address error frames.
 
-Memory map, decoding on A23-A20:
+Memory map, decoding on A23-A20. `$000000` changes once at startup:
 
-| range | contents |
-|---|---|
-| `$000000` | boot ROM, 8KB M9K, read-only; reset SSP/PC vectors live here |
-| `$100000` | SRAM, 512KB (CPU A1-A18 -> SRAM A0-A17, already wired that way) |
+| range | before the remap | after the remap |
+|---|---|---|
+| `$000000` | boot ROM -- reset SSP and PC only | **SRAM**: a writable vector table |
+| `$100000` | SRAM, 512KB | SRAM, the same cells as `$000000` |
+| `$E00000` | boot ROM, 8KB M9K | boot ROM, unchanged |
 | `$F00001`, `$F00003` | UART data and status, odd addresses so `move.b` lands on `/LDS` and D7-D0 |
 | `$F00005`, `$F00007`, `$F00009` | SPI data, status and control for the microSD card |
 
@@ -369,6 +370,72 @@ is tri-stated with a weak pull-up, so `/RESET` and `/HALT` float high and the
 FPGA output too and therefore static -- a 68000 with no clock edges cannot
 execute anything -- and the SRAM's `/CE` floats high, so nothing is driving the
 bus either. The instant the FPGA takes over, its POR counter starts from zero.
+
+## RAM at zero, so loaded code owns the vector table
+
+The 68000 has **no VBR**: the exception vector table is permanently at `$000000`, so whatever
+lives there owns every exception, every `TRAP` and every interrupt vector. With ROM at zero,
+loaded code can only reach them through some indirection the ROM provides -- which freezes a ROM
+ABI and still cannot hand over the reset vector. So the board does what real 68000 machines did:
+ROM answers at zero just long enough to boot, then RAM takes over.
+
+The CPU needs ROM at zero for exactly eight bytes -- the initial SSP at `$000000` and the initial
+PC at `$000004`. **The ROM is linked at `$E00000` and its reset vector points there**, so ROM code
+executes from `$E00000` from its first instruction and never from region 0 at all. That is what
+makes the handover safe: flipping the map cannot pull the ground out from under the code doing
+the flipping.
+
+SRAM stays visible at `$100000` as well, and that alias is load-bearing twice. It lets the ROM
+populate the table before the flip, while `$000000` is still read-only ROM; and because it is not
+region 0 it is exempt from the write protection below, so installing a vector is an ordinary
+write to `$100000 + n`.
+
+A hardware reset clears the remap, so a power cycle always comes up with ROM at zero and the
+monitor reachable. Vectors the loaded code has not hooked still point into the ROM, so the
+monitor stays the floor you cannot fall through.
+
+```
+> M 0
+000000: 00 18 00 00 00 E0 01 00 00 E0 04 6C 00 E0 04 72  ...........l...r
+> M E00000
+E00000: 00 18 00 00 00 E0 01 00 00 E0 04 6C 00 E0 04 72  ...........l...r
+```
+
+RAM at zero, matching the ROM's master copy: initial SSP `$180000`, initial PC `$E00100`.
+
+### Null pointers are trapped, not silently fatal
+
+With RAM at zero a null-pointer write would eat the vector table and surface hours later, or at
+the next reset. One comparator in the glue turns it into a bus error that names the address:
+
+```
+> D 0 FF
+BUS/ADDRESS ERROR v=02 sr=2708 pc=00E002E6 addr=00000000 op=FFE8
+```
+
+Writes below `$400` in region 0 get `/BERR` and no `/DTACK`, so the CPU takes the bus error and
+the SRAM never sees the cycle. The `$100000` alias is unaffected, which is what keeps the
+protection usable rather than something to be switched off and forgotten. `$F0000B` bit 1 opens
+it for code that would rather write at zero directly.
+
+### Loaded code can now own a vector
+
+`firmware/m68k/trapdemo.S` claims `TRAP #1` -- the vector a DOS would use for system calls,
+exactly as CP/M-68K's BDOS did -- and this program simply could not exist before the remap:
+
+```
+installed my own TRAP #1 handler at 0010104A
+  -> in MY handler, reached through RAM at $000084
+rte came back; vector restored
+```
+
+### What this costs
+
+Loaded images now link at **`$101000`** rather than `$100000`, because the bottom 256 bytes of
+SRAM *are* the vector table. 4KB is reserved rather than 256 bytes, leaving room for system
+variables later. The monitor refuses any load, SD boot header or sector destination below it, and
+the `T` command starts its test above it so rerunning it cannot wipe the live vectors -- while
+the boot pass still covers the whole chip, because it runs before the table is copied in.
 
 ## C on this board, and FatFs
 

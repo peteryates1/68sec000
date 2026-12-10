@@ -620,3 +620,30 @@ reachable by their 8.3 alias, which for a DOS is thematically appropriate anyway
 already exists; a variant that captures a window of cycles ending at a write to a nominated
 address would name the writing instruction directly, which is the one thing software
 instrumentation cannot do from inside.
+
+## Remapping RAM to zero: the two things that bite
+
+The design is in the README. Two practical notes that are easy to get wrong.
+
+**The vector table lands exactly where loaded images used to go.** The table is at `$000000`,
+which is the same 256 cells as `$100000`, which was every image's load address. The first boot
+after the remap worked perfectly and then the SD boot loaded `hello.bin` straight over the
+vector table -- and because `hello.bin` ran fine and returned, nothing looked wrong until
+`M 0` showed `48 E7 FF FE` where the initial SSP should be. The fix is a `USERBASE` of
+`$101000` enforced by every range check in the ROM: the loader, the SD boot header, the
+sector read/write destination and the install command.
+
+The `T` command needed the same treatment, less obviously. `sramtest` fills the whole chip with
+address-as-data, which is correct on the boot pass -- it runs *before* the table is copied in --
+but would wipe the live vectors if rerun from the monitor afterwards. It now takes its start
+address in `%d0`: `SRAMBASE` at boot, `USERBASE` from the `T` command.
+
+**The decode costs timing.** Worst-case setup slack went from 8.012ns to 5.484ns when region 0
+became conditional and the write-protect comparator went in. Still comfortable at 50MHz with
+273 of 6,272 logic elements, but it is the largest single step this design has taken and worth
+watching if the CPU clock is ever raised.
+
+One pleasant consequence worth knowing: because `$000000` and `$100000` are the same memory, an
+image linked for a zero-based map runs correctly when loaded through the `$1xxxxx` window, and
+its absolute references resolve to the same cells either way. That makes migrating to a
+conventional zero-based memory map a linker-script change rather than a flag day.

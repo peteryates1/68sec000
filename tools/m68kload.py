@@ -91,8 +91,8 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image", help="raw binary, as objcopy -O binary produces")
     ap.add_argument("--port", default="/dev/ttyUSB0")
-    ap.add_argument("--addr", default="100000",
-                    help="hex load address, default 100000 (the base of the SRAM)")
+    ap.add_argument("--addr", default="101000",
+                    help="hex load address, default 101000 (just above the vector table)")
     ap.add_argument("--run", action="store_true",
                     help="G the load address afterwards and relay what it prints")
     ap.add_argument("--install", action="store_true",
@@ -108,10 +108,11 @@ def main():
         data = f.read()
     if not data:
         sys.exit(f"{args.image} is empty")
-    # $17F000 is where the monitor keeps its line buffer and below which its stack grows; the
-    # board enforces this too, but failing here costs nothing and explains itself better.
-    if addr < 0x100000 or addr + len(data) > 0x17F000:
-        sys.exit(f"{len(data)} bytes at ${addr:06X} does not fit 100000..17F000")
+    # Below $101000 is the exception vector table -- the same cells as $000000 after the ROM
+    # hands the map over -- and above $17F000 are the monitor's variables and stack. The board
+    # enforces both; failing here costs nothing and explains itself better.
+    if addr < 0x101000 or addr + len(data) > 0x17F000:
+        sys.exit(f"{len(data)} bytes at ${addr:06X} does not fit 101000..17F000")
 
     want = checksum(data)
     print(f"{args.image}: {len(data)} bytes -> ${addr:06X}..${addr + len(data) - 1:06X}, "

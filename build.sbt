@@ -249,7 +249,7 @@ def loadAndRun(base: File, port: String, image: File, addr: String, log: Logger,
 
 loadDemo := {
   val base = (ThisBuild / baseDirectory).value
-  loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log)
+  loadAndRun(base, serialPort.value, demoImage.value, "101000", streams.value.log)
 }
 
 // Load and then install, so the board boots it at the next reset with nothing attached but
@@ -257,7 +257,7 @@ loadDemo := {
 // involved, which is the point of having the SD driver in ROM alongside the monitor.
 installDemo := {
   val base = (ThisBuild / baseDirectory).value
-  loadAndRun(base, serialPort.value, demoImage.value, "100000", streams.value.log,
+  loadAndRun(base, serialPort.value, demoImage.value, "101000", streams.value.log,
              extra = Seq("--install"))
 }
 
@@ -307,7 +307,7 @@ cDemo := {
     sys.error(("the image uses instructions the 68000 does not have:" +: bad).mkString("\n"))
   log.info(s"chello.bin: ${(fw / "chello.bin").length()} bytes, clean 68000 code")
 
-  loadAndRun(base, serialPort.value, fw / "chello.bin", "100000", log)
+  loadAndRun(base, serialPort.value, fw / "chello.bin", "101000", log)
 }
 
 // The C flags for anything built for this board. Three are not style, they are load-bearing,
@@ -354,7 +354,7 @@ fatTest := {
   run(Seq("python3", "-I", "-B", (base / "tools" / "check68000.py").getAbsolutePath,
           pfx + "objdump", "fattest.elf"))
   log.info(s"fattest.bin: ${(dir / "fattest.bin").length()} bytes")
-  loadAndRun(base, serialPort.value, dir / "fattest.bin", "100000", log)
+  loadAndRun(base, serialPort.value, dir / "fattest.bin", "101000", log)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"
@@ -363,7 +363,7 @@ loadImage := {
   if (args.isEmpty) sys.error("usage: loadImage <image.bin> [<hex load address>]")
   val base = (ThisBuild / baseDirectory).value
   loadAndRun(base, serialPort.value, file(args.head).getAbsoluteFile,
-             args.lift(1).getOrElse("100000"), streams.value.log)
+             args.lift(1).getOrElse("101000"), streams.value.log)
 }
 
 generateM68kGlue := Def.taskDyn {
