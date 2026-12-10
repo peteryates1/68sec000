@@ -10,6 +10,10 @@
 #define SPI_DATA    (*(volatile unsigned char *)(IOBASE + 5))
 #define SPI_STAT    (*(volatile unsigned char *)(IOBASE + 7))
 #define SPI_CTL     (*(volatile unsigned char *)(IOBASE + 9))
+/* Programmable SPI half-period: rate = 50MHz / (2 * (v + 1)), so 63 is 391kHz, 7 is 3.125MHz
+ * and 1 is 12.5MHz. Writing 0 hands control back to the SPI_FAST bit, which is what the boot
+ * ROM uses and what the hardware comes up in. */
+#define SPI_DIV     (*(volatile unsigned char *)(IOBASE + 13))
 
 #define UART_RXRDY  0x01
 #define UART_TXBUSY 0x02

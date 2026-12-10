@@ -17,6 +17,34 @@
 #define TYPE_BYTE  1   /* standard capacity: command argument is a byte offset */
 #define TYPE_BLOCK 2   /* SDHC/SDXC: command argument is a sector number */
 
+/* The card always sends a CRC16 after a data block, and until now this driver read it and threw
+ * it away -- so a corrupted transfer was indistinguishable from a good one, which is exactly the
+ * wrong property when the SPI transport is the thing under suspicion. Checking is off by default
+ * because it costs 4096 shifts per sector and the DOS reads a lot of sectors; the sweep turns it
+ * on. A table-driven CRC would make it cheap enough to leave on permanently.
+ *
+ * CRC-16-CCITT, polynomial x^16 + x^12 + x^5 + 1, initial value zero, as the SD specification
+ * requires for data blocks. */
+static int           sd_crc_on;
+static unsigned long sd_crc_bad;
+
+static unsigned short crc16(const unsigned char *p, int n)
+{
+    unsigned short c = 0;
+    int i, j;
+    for (i = 0; i < n; i++) {
+        c = (unsigned short)(c ^ ((unsigned short)p[i] << 8));
+        for (j = 0; j < 8; j++)
+            c = (unsigned short)((c & 0x8000u) ? (unsigned short)((c << 1) ^ 0x1021u)
+                                               : (unsigned short)(c << 1));
+    }
+    return c;
+}
+
+void sd_crc_check(int on)        { sd_crc_on = on; }
+unsigned long sd_crc_errors(void) { return sd_crc_bad; }
+void sd_crc_reset(void)          { sd_crc_bad = 0; }
+
 static unsigned char sd_ctl;
 static unsigned char sd_type;
 static unsigned char sd_last_r1;
@@ -251,7 +279,15 @@ int sd_read_block(unsigned long lba, unsigned char *buf)
 data:
     for (i = 0; i < 512; i++)
         buf[i] = rx();
-    rx(); rx();                          /* CRC, discarded: off in SPI mode */
+    {
+        /* The CRC16 is always sent and always meaningful, whatever SPI mode does to COMMAND
+         * CRC checking. It is counted rather than returned as an error so that enabling the
+         * check cannot change what the DOS does -- the count is the diagnostic. */
+        unsigned short got = (unsigned short)((unsigned short)rx() << 8);
+        got = (unsigned short)(got | rx());
+        if (sd_crc_on && got != crc16(buf, 512))
+            sd_crc_bad++;
+    }
     cs(0);
     return 0;
 

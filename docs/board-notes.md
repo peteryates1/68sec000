@@ -1239,3 +1239,75 @@ reports the monitor while the DOS is running, after which an `L 101000` command 
 image over the running DOS and everything downstream is noise. That cost two test runs and
 produced a convincing-looking 12/12 failure that meant nothing. `tools/boardlib.py` has the
 check that distinguishes them, and the loaders are worth reusing for the same reason.
+
+## The SD transport measured, and largely exonerated
+
+The SPI master had to be de-rated from 12.5MHz to 3.125MHz during bring-up because every fast
+transfer failed, and that fix was found empirically rather than derived -- so the margin at the
+rate we settled on had never been measured. With the SD transport one of only two hypotheses
+left for the intermittent stack corruption, guessing was not good enough.
+
+Two things were added to make a real measurement possible.
+
+**A programmable SPI half-period**, register 6 at `$F0000D`: rate = 50MHz / (2 * (v+1)), so 63 is
+391kHz, 7 is 3.125MHz and 1 is 12.5MHz. Writing 0 hands control back to the old two-rate
+`SPI_FAST` bit, which is what keeps the frozen boot ROM working without a rebuild.
+
+**CRC16 verification.** The card always sends a CRC16 after a data block and this driver read it
+and threw it away, so a corrupted transfer was indistinguishable from a good one -- precisely the
+wrong property when the transport is the suspect. `sd_read_block` now checks it against
+CRC-16-CCITT over the 512 bytes and counts failures. Checking is off by default because it costs
+4096 shifts a sector and the DOS reads a lot of sectors; enabling it never changes what a read
+returns, so the count is the whole diagnostic. A table-driven CRC would make it cheap enough to
+leave on permanently.
+
+`sbt sdSweep` then walks the rate range. Nothing above the driver is involved -- no FatFs, no
+DOS, no system calls -- so the only things under test are the FPGA's SPI master, the wiring and
+the card. Errors are caught three ways: the CRC16, comparison against a reference block read at
+391kHz and only accepted when two consecutive reads agree, and the driver's own failure return.
+
+```
+  rate   div   reads   CRC bad   mismatch   failed
+   390k    63      96         0          0        0
+   781k    31      96         0          0        0
+  1562k    15      96         0          0        0
+  2083k    11      96         0          0        0
+  3125k     7      96         0          0        0      <- the rate in use
+  4166k     5      96         0          0        0
+  5000k     4      96         0          0        0
+  6250k     3      96         0          0        0
+  8333k     2      96         0          0        0
+ 12500k     1      96         0          0       96      <- unreliable
+```
+
+and `sbt sdSoak`, the same source built with `-DSOAK`, hammers the operating rate and one step up:
+
+```
+  3125k     7    1000         0          0        0
+  6250k     3    1000         0          0        0
+```
+
+**2864 CRC-verified reads, zero errors of any kind, up to 8.33MHz.** Three conclusions.
+
+**The transport has large margin at the rate we use.** Clean to 8.33MHz against an operating rate
+of 3.125MHz is a factor of 2.7. It is not marginal.
+
+**The 12.5MHz failure is a cliff, not degradation.** 96 of 96 reads fail, with the card's R1 and
+the data tokens both garbage -- not the handful of bad blocks that a marginal setup would give.
+That matches the bring-up diagnosis exactly: at 12.5MHz the two-stage BufferCC synchroniser on
+MISO has no settling budget. The divider is integer, so 8.33MHz and 12.5MHz are adjacent steps
+and nothing between them can be tried.
+
+**This largely exonerates the transport as the cause of the intermittent stack corruption**, and
+it removes the mechanism that made the leading hypothesis plausible. The idea was that a
+transport returning occasional bad data would send the SD and FatFs layers down rarely-taken
+error paths, one of which might have a stack imbalance. But none of those 2864 reads took an
+error path, so whatever makes the corruption rare is not an SD error. The remaining candidates
+are a rare path reached some other way, and a bus or memory integrity fault that is not the SPI
+engine.
+
+**An available change, not yet made.** 1000 clean reads at 6.25MHz means the DOS could set
+`SPI_DIV = 3` after init and double its file I/O rate, without touching the boot ROM -- the ROM
+keeps using the `SPI_FAST` bit at 3.125MHz, so the standalone boot path is unaffected. Left as a
+decision rather than taken, because the SD boot is load-bearing for standalone operation and a
+throughput gain is not worth spending that risk without being asked.

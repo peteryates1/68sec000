@@ -360,7 +360,16 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // 68000 rather than the other way round.
     val miso = BufferCC(io.sdMiso, init = False)
 
-    val halfLimit = spiFast ? U(7, 7 bits) | U(63, 7 bits)
+    // A programmable half-period, so the SPI clock can be swept to find where the transport
+    // actually falls over rather than guessing. The rate is 50MHz / (2 * (halfLimit + 1)):
+    //
+    //   63 -> 391kHz   15 -> 1.56MHz   7 -> 3.125MHz   3 -> 6.25MHz   1 -> 12.5MHz
+    //
+    // Zero means "use the old two-rate SPI_FAST bit", so the boot ROM and every existing image
+    // keep working untouched -- this board's bootstrap is frozen and must not need a rebuild to
+    // match a debugging feature.
+    val spiDiv    = Reg(UInt(7 bits)) init 0
+    val halfLimit = (spiDiv =/= 0) ? spiDiv | (spiFast ? U(7, 7 bits) | U(63, 7 bits))
 
     when(spiBusy) {
       when(spiHalf === halfLimit) {
@@ -396,7 +405,8 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val doAccess = cycleActive && ready && !accessDone
     when(doAccess) { accessDone := True }
 
-    val ioReg = io.cpuA(3 downto 1) // 0 UART data, 1 UART status, 2 SPI data, 3 SPI status, 4 SPI control
+    val ioReg = io.cpuA(3 downto 1) // 0 UART data, 1 UART status, 2 SPI data, 3 SPI status,
+                                    // 4 SPI control, 5 map control, 6 SPI clock divider
     when(doAccess && isIo) {
       when(rwN) {
         when(ioReg === 0) { rxReady := False } // reading the data register consumes the byte
@@ -423,6 +433,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
           spiCsOn := io.cpuD(0)
           spiFast := io.cpuD(1)
         }
+        when(ioReg === 6) { spiDiv := io.cpuD(6 downto 0).asUInt }
         when(ioReg === 5) {
           ramAtZero := io.cpuD(0)
           vecOpen   := io.cpuD(1)

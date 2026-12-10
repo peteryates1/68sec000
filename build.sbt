@@ -106,6 +106,8 @@ lazy val dosImage = taskKey[File]("build the DOS")
 lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
 lazy val rdtestApp = taskKey[Unit]("build firmware/dosapps/rdtest.c")
+lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
+lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
 lazy val dosApp = taskKey[File]("build firmware/dosapps/cat.c into a DOS program")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
@@ -444,6 +446,24 @@ installDos := {
 // A program for the DOS: links at $120000 and reaches the outside world only through TRAP #1.
 // It shares cstart.S and minilibc.c with the DOS rather than having copies -- the paths look odd
 // in the object names and that is the price of not duplicating them.
+sdSweep := {
+  val base = (ThisBuild / baseDirectory).value
+  // Reuses the DOS's driver and console verbatim: the point is to measure the transport the
+  // operating system actually uses, not a separate copy of it that might differ.
+  buildM68kC(base, base / "firmware" / "sdsweep", m68kPrefix.value, Seq("-I../dos"),
+             Seq("../dos/cstart.S"),
+             Seq("sweep", "../dos/sd_spi", "../dos/con", "../dos/minilibc", "../dos/m68kdiv"),
+             "../dos/dos.ld", "sweep", streams.value.log)
+}
+
+sdSoak := {
+  val base = (ThisBuild / baseDirectory).value
+  buildM68kC(base, base / "firmware" / "sdsweep", m68kPrefix.value, Seq("-I../dos", "-DSOAK"),
+             Seq("../dos/cstart.S"),
+             Seq("sweep", "../dos/sd_spi", "../dos/con", "../dos/minilibc", "../dos/m68kdiv"),
+             "../dos/dos.ld", "soak", streams.value.log)
+}
+
 // Separate from dosApp so cat.c stays byte-identical: instrumenting the program under test is
 // what moved the symptom during the first DOS_READ hunt.
 rdtestApp := {
