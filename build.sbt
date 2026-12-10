@@ -421,8 +421,12 @@ dosImage := {
   val base = (ThisBuild / baseDirectory).value
   buildM68kC(base, base / "firmware" / "dos", m68kPrefix.value, Seq("-Ilib/fatfs"),
              Seq("cstart.S", "syscall.S"),
+             // ffunicode is required the moment FF_USE_LFN is non-zero: ff.c's get_fileinfo and
+             // follow_path call ff_uni2oem, ff_oem2uni and ff_wtoupper, which live there. With
+             // LFN off nothing references them, which is why the list could omit it and still
+             // link -- and why turning LFN on fails at link time rather than anywhere useful.
              Seq("dos", "syscall", "con", "sd_spi", "diskio", "minilibc", "m68kdiv",
-                 "lib/fatfs/ff"),
+                 "lib/fatfs/ff", "lib/fatfs/ffunicode"),
              "dos.ld", "dos", streams.value.log)
 }
 

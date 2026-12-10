@@ -1080,3 +1080,123 @@ and a correct detach was reported as a failure. It now checks the first byte.
 
 Also added while hunting: `--fc` to qualify a watchpoint by address space, `--off` to disarm one
 (without which a board left frozen by a watchpoint has no clean recovery), and a 4x deeper ring.
+
+## Long filenames: fixed, and the comparison that made it findable
+
+LFN now works and is enabled. The root cause was mundane and had nothing to do with FatFs:
+**`ffunicode.c` was never in the build's source list.**
+
+`ff.c` calls `ff_uni2oem`, `ff_oem2uni` and `ff_wtoupper` from `get_fileinfo` and `follow_path`,
+and all three live in `ffunicode.c` -- but only when `FF_USE_LFN` is non-zero. With LFN off
+nothing references them, so the omission was completely invisible; turn LFN on and the link
+fails. Whatever was done to get past that during the first attempt is the likeliest source of
+the "3/6 failures with shifting symptoms" that got LFN disabled.
+
+Measured after adding it: 16/16 cold starts clean, and 8/8 runs of the full shell (`dir`, `type`,
+`free`, `?`, `cat` twice) with no failures.
+
+**What made this findable was comparing against atari800-spinalhdl**, where the same FatFs runs on
+an RP2040 supervisor. Two facts settled it immediately:
+
+```
+416c7302ec4939a8f7a97680d049b576  our ff.c
+416c7302ec4939a8f7a97680d049b576  atari800 ff.c
+```
+
+Byte-identical. And the two `ffconf.h` differed in exactly two defines -- `FF_FS_READONLY`
+(1 here, 0 there) and `FF_USE_LFN` (0 here, 1 there). Same library, same configuration, working
+there. So the fault had to be on our side of the line, which is what justified spending time on
+the build rather than on the library.
+
+One LFN behaviour worth knowing, because it looks like a bug: `dir` now prints `test.txt` rather
+than `TEST.TXT`. That is correct -- with LFN enabled `f_readdir` returns the long name, which
+preserves the case the file was created with. A test asserting the 8.3 name will fail against
+correct output.
+
+### Why FF_FS_READONLY stays at 1
+
+Setting it to 0, which would make the configuration identical to the Pico's, is blocked by the
+toolchain rather than by choice. `check68000.py` rejects the result:
+
+```
+dos.elf: 1 instruction(s) the 68000 cannot execute:
+  odd displacement:    103696:	movew #3840,%a0@(11)
+```
+
+3840 is `$0F00` and offset 11 is `DIR_Attr`, so this is FatFs's `dir[11] = AM_LFN; dir[12] = 0;`
+-- two adjacent byte stores that GCC merged into one **misaligned word store**, which faults on a
+68000. It is the same hazard as the `ld_16` merging that `-fno-expensive-optimizations` was added
+for, in the other direction, and `-fno-expensive-optimizations` does not prevent it. Write
+support would need that addressed first; the checker is what makes it a build failure instead of
+an address error somewhere in the SD code.
+
+## The intermittent stack corruption: still open, now precisely characterised
+
+This is **not fixed**. It is the same fault family as the original DOS_READ bug and it is
+documented here in detail because the evidence is expensive to re-gather.
+
+**What it does.** A stack frame's saved registers, saved frame pointer or return address are
+replaced by small integers or by values that are not addresses, and the CPU then executes
+somewhere arbitrary -- usually the boot ROM's address-as-data SRAM test pattern, which is why the
+symptom is so often a Line-A trap or an odd-address fetch a long way from anything real. Observed
+signatures, all from this session:
+
+| | |
+|---|---|
+| `v=0A pc=0010AFB2 op=AFB0` | executing the test pattern; `$10AFB0` holds `$0010AFB0`, so the word at `$10AFB2` is `$AFB0`, which begins with `$A` |
+| `v=03 pc=0017FEFC addr=001056F9 fc=5` | executing inside the stack region itself |
+| `v=03 pc=001028F8 addr=0017FFFF fc=5` | SP went **odd** -- `$17FFFF` is one byte below the stack top, and a corrupted frame pointer through `unlk` does exactly this |
+| `v=03 pc=00102A94 addr=00000009 fc=6` | `follow_path`'s `rts` popped the integer 9 |
+
+**The one case traced to the instruction.** For the last of those, the 1024-cycle ring showed
+`follow_path` storing an incrementing counter through `%sp@(64)`:
+
+```
+195 $102AFE  movel %d0,%sp@(60)    ->  $17FDF6   inside the frame
+201 $102B06  movel %d0,%sp@(64)    ->  $17FDFA   the return address
+204 $17FDFA $0000  WR
+205 $17FDFC $0007  WR
+```
+
+with successive iterations writing `$0006, $0007, $0008, $0009`. The frame was SP=`$17FDBA`, 44
+bytes of saved registers plus 20 bytes of locals, so `base+64` is exactly the return address.
+GCC had compensated its SP-relative offsets by +4 for an argument pushed at `$102AF4`/`$102AF6`
+and not popped until `$102B16`, which should make `%sp@(64)` mean `base+60` -- the last long of
+the locals. The write landed at `base+64` instead, so the compiler's idea of SP and the actual SP
+disagreed by 4 across that register-indirect call.
+
+**A hypothesis that was tested and refuted.** If SP-relative addressing is the problem, a frame
+pointer should avoid it. `-fno-omit-frame-pointer` does remove every `%sp@(6x)` store, and it did
+fix the `follow_path` case -- but measured on the same test it made things **worse** overall:
+
+| flags | `cat`, 12 runs |
+|---|---|
+| `-fno-omit-frame-pointer` | 9 ok, 3 failed |
+| `-fomit-frame-pointer` | 12 ok, 0 failed |
+
+So it moved the symptom rather than removing the cause, which is this project's recurring trap,
+and it is reverted. Anyone tempted to try it again should read that table first.
+
+**Where it stands.** With LFN on and `-fomit-frame-pointer`, normal operation is clean: 8/8 full
+shell runs, 48 checks, and `cat` 12/12. The remaining exposure is the **unstaged** read path
+(`DOS_READ_RAW`), which failed 1 of 9 -- and the contrast is the most useful clue available, since
+`cat` goes through the staged `DOS_READ` and did not fail once in 12 runs. That is weak support
+for the original containment being load-bearing after all, even though its stated mechanism (a
+short count caused by a program-space destination) was separately disproved.
+
+**The trap to use next time**, which caught two of these within a few attempts:
+
+```
+tools/busdbg.py watch 108000 --mask FF8000 --read --fc 6
+```
+
+Arm it AFTER reaching the monitor -- `run --off` disarms the watchpoint, so arming first and then
+resetting the board silently loses it.
+
+## A test-harness trap worth knowing
+
+`"A> "` ends with `"> "`. Any check for the monitor prompt that just looks for `"> "` therefore
+reports the monitor while the DOS is running, after which an `L 101000` command loads the DOS
+image over the running DOS and everything downstream is noise. That cost two test runs and
+produced a convincing-looking 12/12 failure that meant nothing. `tools/boardlib.py` has the
+check that distinguishes them, and the loaders are worth reusing for the same reason.
