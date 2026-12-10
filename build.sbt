@@ -105,6 +105,7 @@ lazy val fatTest = taskKey[Unit]("build the FatFs test, load it into SRAM and ru
 lazy val dosImage = taskKey[File]("build the DOS")
 lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
+lazy val rdtestApp = taskKey[Unit]("build firmware/dosapps/rdtest.c")
 lazy val dosApp = taskKey[File]("build firmware/dosapps/cat.c into a DOS program")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
@@ -439,6 +440,15 @@ installDos := {
 // A program for the DOS: links at $120000 and reaches the outside world only through TRAP #1.
 // It shares cstart.S and minilibc.c with the DOS rather than having copies -- the paths look odd
 // in the object names and that is the price of not duplicating them.
+// Separate from dosApp so cat.c stays byte-identical: instrumenting the program under test is
+// what moved the symptom during the first DOS_READ hunt.
+rdtestApp := {
+  val base = (ThisBuild / baseDirectory).value
+  buildM68kC(base, base / "firmware" / "dosapps", m68kPrefix.value, Seq("-I../dos"),
+             Seq("../dos/cstart.S", "dosabi.S"), Seq("rdtest", "../dos/minilibc"),
+             "app.ld", "rdtest", streams.value.log)
+}
+
 dosApp := {
   val base = (ThisBuild / baseDirectory).value
   buildM68kC(base, base / "firmware" / "dosapps", m68kPrefix.value, Seq("-I../dos"),

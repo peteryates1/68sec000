@@ -517,8 +517,29 @@ hands it back.
 tools/busdbg.py state | halt | run | step [n] | trace | detach
 tools/busdbg.py clkstop | clkstep [n]
 tools/busdbg.py watch 110002 --write
+tools/busdbg.py watch --off                   # disarm; `run --off` recovers a frozen board
 tools/busdbg.py catch 110002 --write --elf firmware/dos/dos.elf
 ```
+
+**Qualifying on the function code is what makes a wild jump catchable.** An address range alone
+cannot tell the CPU *fetching* from high SRAM, which is a bug, from the stack living up there,
+which is normal -- and the stack generates far more traffic, so an unqualified watchpoint fires
+on the wrong thing at once. `FC` separates them: supervisor program is `110`, supervisor data is
+`101`.
+
+```
+tools/busdbg.py watch 170000 --mask FF0000 --read --fc 6
+```
+
+freezes on the first instruction fetch anywhere in `$17xxxx`, with 1024 bus cycles of history
+behind it.
+
+Debug mode ends by itself if the host goes quiet for ~335 ms, and that is not a nicety. A serial
+port open or close can hold the line low past the break threshold, so without the watchdog
+ordinary tool churn could put the FPGA in debug mode with nobody driving it -- after which it ate
+every byte meant for the CPU and the board looked dead. The watchdog releases the **UART only**:
+a freeze, a stopped clock and an armed watchpoint all survive, because `catch` detaches on
+purpose and halt/step are driven by separate invocations of the host tool.
 
 ### What it looks like
 
@@ -547,7 +568,7 @@ alone.
 
 ### Cost and limits
 
-746 logic elements (12% of the device), 29% of M9K for a 256-cycle ring, and 5.9 ns of setup
+898 logic elements (14% of the device), 44% of M9K for a 1024-cycle ring, and 5.7 ns of setup
 slack at 50 MHz. Watchpoint granularity is **bus cycles**, so register-only operations are invisible to them --
 though `clkstep` does step the clock itself, which reaches internal execution. It also does not read
 memory: that would mean driving the address bus, so `cpuA` would have to become bidirectional --

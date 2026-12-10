@@ -487,17 +487,26 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val wpWrite = Reg(Bool()) init False
     val wpRead  = Reg(Bool()) init False
     val wpOn    = Reg(Bool()) init False
+    // Qualifying on the function code is what makes a wild jump catchable. An address range on
+    // its own cannot distinguish the CPU FETCHING from high SRAM, which is the bug, from the
+    // stack living up there, which is normal -- and the stack generates far more traffic, so an
+    // unqualified watchpoint fires on the wrong thing immediately. FC separates them cleanly:
+    // supervisor program is 110, supervisor data 101. With wpFcMask zero the FC is ignored,
+    // which is the original behaviour.
+    val wpFc     = Reg(Bits(3 bits)) init 0
+    val wpFcMask = Reg(Bits(3 bits)) init 0
     val wpHit   = cycleActive && ready && wpOn && porDone &&
                   ((io.cpuA & wpMask) === (wpAddr & wpMask)) &&
+                  ((io.cpuFc & wpFcMask) === (wpFc & wpFcMask)) &&
                   ((!rwN && wpWrite) || (rwN && wpRead))
     when(wpHit) { freeze := True }
 
     // Trace ring. 256 cycles of 8 bytes, captured 120ns into each cycle for the same reason the
     // bus spy does: the 68000 asserts /UDS and /LDS a clock after /AS on a write, and the data
     // bus is only meaningful once whoever is answering has driven it.
-    val trDepth = 256
+    val trDepth = 1024
     val trMem   = Mem(Bits(64 bits), trDepth)
-    val trWr    = Reg(UInt(8 bits)) init 0
+    val trWr    = Reg(UInt(10 bits)) init 0
     val trCount = Reg(UInt(16 bits)) init 0
     val trSeq   = Reg(UInt(8 bits)) init 0
     val trFlags = B(0, 3 bits) ## dbgStall ## rwN ## udsN ## ldsN ## False
@@ -525,7 +534,13 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     } otherwise {
       capCnt := 0
     }
-    val trCap   = cycleActive && capCnt === 12 && porDone
+    // Capture stops while the host is attached, and that is a correctness requirement rather
+    // than an optimisation. The readout indexes the ring from trWr, so if trWr keeps advancing
+    // during a dump then every byte comes from a different window and the records interleave --
+    // observed as sequence numbers running 54, 28, 2, 232, 206, descending by 26 with wraps,
+    // instead of incrementing by one. Freezing the ring on attach makes a dump coherent by
+    // construction, whether or not the CPU happens to be frozen too.
+    val trCap   = cycleActive && capCnt === 12 && porDone && !dbgMode
     when(trCap) {
       trMem.write(trWr, trRec)
       trWr  := trWr + 1
@@ -541,18 +556,21 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val CMD_STEP  = 0x73  // 's'  one bus cycle
     val CMD_STEPN = 0x53  // 'S'  + 2 bytes, big-endian count
     val CMD_STATE = 0x67  // 'g'  -> 10 bytes of current bus state
-    val CMD_WATCH = 0x77  // 'w'  + 7 bytes: addr[3], mask[3], flags
+    val CMD_WATCH = 0x77  // 'w'  + 8 bytes: addr[3], mask[3], flags, fc
     val CMD_TRACE = 0x74  // 't'  -> 2 bytes count then 256 records
     val CMD_EXIT  = 0x78  // 'x'  hand the UART back to the CPU
     val CMD_CSTOP = 0x63  // 'c'  stop the CPU clock outright, parked low
     val CMD_CSTEP = 0x43  // 'C'  + 2 bytes: advance that many clock half-cycles, then stop
 
     val dbgCmd   = Reg(Bits(8 bits)) init 0
-    val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 7)
+    val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 8)
     val dbgNeed  = Reg(UInt(4 bits)) init 0
-    val dbgIdx   = Reg(UInt(3 bits)) init 0
-    val dbgSend  = Reg(UInt(12 bits)) init 0   // bytes still to send
-    val dbgSent  = Reg(UInt(12 bits)) init 0   // index of the next byte
+    val dbgIdx   = Reg(UInt(3 bits)) init 0   // indexes dbgArgs, 8 entries, so exactly 3 bits
+    // 14 bits, not 12: a full trace dump is 2 + 1024*8 = 8194 bytes, and 8194 does not fit in
+    // 12 bits. It wrapped to 2, so the dump sent its two header bytes and stopped -- a silent
+    // truncation rather than an error, which is the kind that wastes an afternoon.
+    val dbgSend  = Reg(UInt(14 bits)) init 0   // bytes still to send
+    val dbgSent  = Reg(UInt(14 bits)) init 0   // index of the next byte
     // A REGISTERED pulse, not a combinational one, and the distinction is the whole command
     // parser working or not. `dbgCmd` is a register: assigning it and testing it in the same
     // cycle reads the PREVIOUS command, because registers do not update until the cycle ends.
@@ -565,7 +583,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val argCount = UInt(4 bits)
     argCount := 0
     when(dbgRxByte === B(CMD_STEPN, 8 bits)) { argCount := 2 }
-    when(dbgRxByte === B(CMD_WATCH, 8 bits)) { argCount := 7 }
+    when(dbgRxByte === B(CMD_WATCH, 8 bits)) { argCount := 8 }
     when(dbgRxByte === B(CMD_CSTEP, 8 bits)) { argCount := 2 }
 
     when(dbgRxValid) {
@@ -601,9 +619,11 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         is(B(CMD_WATCH, 8 bits)) {
           wpAddr  := (dbgArgs(0) ## dbgArgs(1) ## dbgArgs(2)).asUInt
           wpMask  := (dbgArgs(3) ## dbgArgs(4) ## dbgArgs(5)).asUInt
-          wpWrite := dbgArgs(6)(0)
-          wpRead  := dbgArgs(6)(1)
-          wpOn    := dbgArgs(6)(7)
+          wpWrite  := dbgArgs(6)(0)
+          wpRead   := dbgArgs(6)(1)
+          wpOn     := dbgArgs(6)(7)
+          wpFc     := dbgArgs(7)(2 downto 0)
+          wpFcMask := dbgArgs(7)(6 downto 4)
         }
         is(B(CMD_TRACE, 8 bits)) { dbgSend := 2 + trDepth * 8 }
         // Not `dbgMode := False` here: that would stop the response being sent, because the
@@ -667,6 +687,32 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         }
       }
     }
+
+    // Watchdog: leave debug mode if the host stops talking.
+    //
+    // This exists because the plain break trigger turned out to be too easy to hit by accident.
+    // Opening or closing a serial port can hold the line low for longer than the 120us the break
+    // detector needs, so ordinary port churn -- a tool starting up, a script exiting -- could put
+    // the FPGA in debug mode with nobody driving it. From then on the FPGA ate every byte meant
+    // for the CPU and the board looked dead. That cost two experiments before it was understood,
+    // and it is the kind of fault that silently invalidates results rather than announcing
+    // itself, so the fix belongs in the hardware rather than in a habit of always detaching.
+    //
+    // A real host sends '?' immediately and keeps issuing commands, so any genuine session
+    // refreshes this long before it expires. 2^24 clk50 ticks is about 335ms.
+    //
+    // It clears dbgMode ONLY. freeze, clkStop and the watchpoint deliberately survive, because
+    // `catch` arms a watchpoint and then detaches on purpose, and halt/step are driven by
+    // separate invocations of the host tool: releasing the CPU here would break both. A frozen
+    // CPU with the UART handed back cannot talk, but it is genuinely halted, and attaching again
+    // and running recovers it.
+    val dbgIdle = Reg(UInt(24 bits)) init 0
+    when(!dbgMode || dbgRxValid || dbgSend =/= 0 || txBusy) {
+      dbgIdle := 0
+    } otherwise {
+      when(dbgIdle =/= U(dbgIdle.maxValue)) { dbgIdle := dbgIdle + 1 }
+    }
+    when(dbgMode && dbgIdle === U(dbgIdle.maxValue)) { dbgMode := False }
 
     // Push the response out. Last assignment wins over the CPU's own write to the data register
     // above, which is what gives the debugger the transmitter -- and the CPU is frozen while

@@ -50,7 +50,7 @@ from serialio import open_raw, read_available  # noqa: E402
 
 IDENT = b"68KDBG1\x00"
 REC = 8
-DEPTH = 256
+DEPTH = 1024
 
 FC = {0b001: "user data", 0b010: "user prog", 0b101: "sv data", 0b110: "sv prog",
       0b111: "cpu space"}
@@ -85,8 +85,11 @@ def command(fd, out, nreply, timeout=3.0):
 
 
 def ack(fd, out, what):
+    # Compare only the first byte. A read can return a whole chunk, and after `run` or `detach`
+    # the CPU starts talking again immediately, so the ack legitimately arrives with the CPU's
+    # own output trailing it -- which looked like a failure until this was first byte only.
     r = command(fd, out, 1)
-    if r != b"+":
+    if r[:1] != b"+":
         sys.exit(f"{what}: expected an ack, got {r!r}")
 
 
@@ -176,15 +179,18 @@ def show_trace(fd, elfs, objdump, limit):
               f"{'rd ' if rd else 'WR '} {FC.get(rc['fc'], '?'):<12} {note} {mark}")
 
 
-def set_watch(fd, addr, mask, on_write, on_read, enable=True):
+def set_watch(fd, addr, mask, on_write, on_read, enable=True, fc=None):
     flags = (1 if on_write else 0) | (2 if on_read else 0) | (0x80 if enable else 0)
+    # fc is compared only where its mask has bits set, so None means "any address space".
+    fcbyte = 0 if fc is None else ((7 << 4) | (fc & 7))
     payload = bytes([ord("w"),
                      (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
                      (mask >> 16) & 0xFF, (mask >> 8) & 0xFF, mask & 0xFF,
-                     flags])
+                     flags, fcbyte])
     ack(fd, payload, "watch")
     kinds = ",".join(k for k, v in (("write", on_write), ("read", on_read)) if v)
-    print(f"  watching ${addr:06X} mask ${mask:06X} on {kinds or 'nothing'}"
+    where = "any space" if fc is None else f"FC={fc:03b} ({FC.get(fc, '?')})"
+    print(f"  watching ${addr:06X} mask ${mask:06X} on {kinds or 'nothing'}, {where}"
           f" ({'armed' if enable else 'disarmed'})")
 
 
@@ -199,6 +205,10 @@ def main():
     ap.add_argument("--mask", default="FFFFFF", help="hex address mask, default exact match")
     ap.add_argument("--write", action="store_true", help="watch writes")
     ap.add_argument("--read", action="store_true", help="watch reads")
+    ap.add_argument("--fc", help="only match this function code, e.g. 6 for supervisor program "
+                                 "(instruction fetch) or 5 for supervisor data")
+    ap.add_argument("--off", action="store_true",
+                    help="disarm the watchpoint (with `watch`), or just resume (with `run`)")
     ap.add_argument("--elf", action="append", default=[],
                     help="ELF to name instruction fetches from; repeatable")
     ap.add_argument("--objdump", default="m68k-linux-gnu-objdump")
@@ -218,6 +228,10 @@ def main():
         elif args.cmd == "halt":
             ack(fd, b"h", "halt"); show_state(fd)
         elif args.cmd == "run":
+            # --off also disarms, which is what you want when recovering a board left frozen by
+            # a watchpoint: resuming alone would just hit it again.
+            if args.off:
+                set_watch(fd, 0, 0, False, False, enable=False)
             ack(fd, b"r", "run"); print("  running")
         elif args.cmd == "step":
             n = int(args.arg or "1")
@@ -227,10 +241,14 @@ def main():
                 ack(fd, bytes([ord("S"), (n >> 8) & 0xFF, n & 0xFF]), "step")
             show_state(fd)
         elif args.cmd == "watch":
-            if not args.arg:
-                sys.exit("watch needs an address")
-            set_watch(fd, int(args.arg, 16), int(args.mask, 16),
-                      args.write or not args.read, args.read)
+            if args.off:
+                set_watch(fd, 0, 0, False, False, enable=False)
+            elif not args.arg:
+                sys.exit("watch needs an address, or --off to disarm")
+            else:
+                set_watch(fd, int(args.arg, 16), int(args.mask, 16),
+                          args.write or not args.read, args.read,
+                          fc=int(args.fc, 0) if args.fc else None)
         elif args.cmd == "trace":
             show_trace(fd, args.elf, args.objdump, args.limit)
         elif args.cmd == "clkstop":
@@ -250,7 +268,8 @@ def main():
             if not args.arg:
                 sys.exit("catch needs an address")
             set_watch(fd, int(args.arg, 16), int(args.mask, 16),
-                      args.write or not args.read, args.read)
+                      args.write or not args.read, args.read,
+                      fc=int(args.fc, 0) if args.fc else None)
             ack(fd, b"r", "run")
             print(f"  running; waiting up to {args.wait:.0f}s for the watchpoint")
             deadline = time.monotonic() + args.wait

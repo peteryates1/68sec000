@@ -996,3 +996,87 @@ boot image returned
 
 and the debugger answering a break afterwards. Since the design could only have reached the FPGA
 from the EPCS, that is proof the flashed bitstream is the current one.
+
+## Hunting DOS_READ with the debugger: what it disproved
+
+The short answer is that the containment committed in 431e7cb was built on a diagnosis that does
+not hold, the underlying fault is intermittent, and it has not reproduced since. No fix is
+claimed. What follows is the evidence, because the next attempt should not start from the wrong
+premise again.
+
+**The stated trigger is not the trigger.** `DOS_READ_RAW` was added as a diagnostic twin of
+`DOS_READ` that hands FatFs the *caller's* pointer instead of staging through DOS memory, with
+both paths in ONE binary so that comparing them does not also compare two code layouts -- which
+is how this hunt went wrong the first time. Against the same ten-byte file it measured 10/10 and
+8/8 correct, byte count and `fptr` and `objsize` all right, reported from inside the DOS so the
+program under test is never perturbed. A destination in the program's address space does not
+cause a short count.
+
+**The real fault corrupts the PC, not the code, and it is intermittent.** Restoring the exact
+pre-staging source (`git checkout 431e7cb^`) with `cat.bin` byte-identical gave three different
+failures in a row:
+
+| | |
+|---|---|
+| `EXCEPTION v=04 pc=00102162 op=00CE` | illegal instruction -- but `$102162` is the *displacement word* of the `bcs.w` at `$102160`, so control landed partway through a valid instruction |
+| `BUS/ADDRESS ERROR v=03 pc=00101682 addr=0010177D on a read fc=6` | instruction fetch at an odd address, one byte below a legitimate target, popped by the `rts` at `$101680` |
+| wild execution at `$17EFF2`-`$17F006` | the CPU fetching the boot ROM's address-as-data SRAM test pattern as code, looping until it made an odd access and took an address error |
+
+Two things were then established that rule out whole families of explanation. The code was **not**
+corrupted: `M 102158` showed `FF FF DE 83 DE 80 B4 87 65 00 00 CE`, matching the ELF exactly,
+identical before and after the crash. And the build is **not** a 68020-contamination case:
+`check68000.py` reports clean, and there is no `61ff` anywhere in the image, so this is not
+another instance of the libgcc long-branch problem that `m68kdiv.c` fixed.
+
+Then it ran 15/15 clean across restarts with a wild-fetch trap armed, and has not failed since.
+The only change between the failures and the successes was the FPGA bitstream, which does not
+touch the CPU bus interface -- so the honest conclusion is that this is an intermittent fault
+whose trigger is not yet identified, and that chasing it while it will not reproduce is how the
+first hunt produced three false fixes off three-run samples.
+
+**The trap that will catch it** is left documented rather than guessed at next time. A wild jump
+cannot be caught by an address range alone, because the stack lives in the same high SRAM and
+generates far more traffic; it needs the function code, since a wild fetch is supervisor program
+(110) while stack traffic is supervisor data (101):
+
+```
+tools/busdbg.py watch 170000 --mask FF0000 --read --fc 6
+```
+
+That freezes the CPU on the first instruction fetch anywhere in `$17xxxx`, with 1024 bus cycles
+of history behind it.
+
+## Four defects the debugger had, found by using it
+
+Each of these would have quietly invalidated results rather than announcing itself, which is the
+argument for shaking an instrument down on a known-good target before trusting it on a real bug.
+
+**It could steal the console from the CPU indefinitely.** Entering debug mode on a serial BREAK
+is robust against payload data, but a port open or close can hold the line low for longer than
+the 120us the detector needs. Ordinary tool churn therefore put the FPGA in debug mode with
+nobody driving it, after which it ate every byte meant for the CPU and the board looked dead.
+That cost two experiments. There is now a watchdog: no command for ~335ms and debug mode ends.
+It clears `dbgMode` only -- `freeze`, `clkStop` and the watchpoint survive on purpose, because
+`catch` arms a watchpoint and detaches deliberately, and halt/step are driven by separate
+invocations of the host tool.
+
+**Trace dumps were incoherent whenever the CPU was not frozen.** The readout indexes the ring
+from `trWr`, so while capture continued every byte came from a different window and records
+interleaved -- visible as sequence numbers running 54, 28, 2, 232, 206, descending by 26 with
+wraps, instead of incrementing by one. Capture now stops while the host is attached, which makes
+a dump coherent by construction. Two consecutive dumps being byte-identical is the check.
+
+This one mattered: before it was fixed, a trace appeared to show `$DEE0` at `$10215C` and `$6544`
+at `$102160` where the ELF had `$DE80` and `$6500`, which read exactly like code corruption and
+sent the hunt after a non-existent stray write. `M` from the monitor is what disproved it.
+
+**A full trace dump sent two bytes.** Raising the ring to 1024 entries made the response
+2 + 1024*8 = 8194 bytes, which does not fit the 12-bit send counter; it wrapped to 2, so the dump
+emitted its header and stopped. Widened to 14 bits.
+
+**`ack` compared a whole chunk against `+`.** After `run` or `detach` the CPU starts talking
+immediately, so the acknowledgement legitimately arrives with the CPU's own output trailing it,
+and a correct detach was reported as a failure. It now checks the first byte.
+
+Also added while hunting: `--fc` to qualify a watchpoint by address space, `--off` to disarm one
+(without which a board left frozen by a watchpoint has no clean recovery), and a 4x deeper ring.
