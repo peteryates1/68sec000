@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Host side of the FPGA's hardware debugger for the MC68SEC000.
+
+    tools/busdbg.py state
+    tools/busdbg.py halt | run | step [n]
+    tools/busdbg.py watch 101234 --write
+    tools/busdbg.py trace --elf firmware/dos/dos.elf
+    tools/busdbg.py catch 101234 --write --elf firmware/dos/dos.elf
+
+The FPGA generates the CPU's clock and terminates every one of its bus cycles, which is what
+makes it the right place for this: it can stop the CPU between cycles, watch every address it
+touches and keep a history, none of which the CPU can be asked to do about itself -- and all of
+which keep working when the CPU is wedged.
+
+Stopping is done by withholding /DTACK, not by gating the clock. The 68000 inserts wait states
+for as long as /DTACK is absent, so the CPU freezes inside the cycle it has already started with
+the address, data, FC and strobes still on the bus. Gating the clock would be out of spec: the
+M68000 user's manual says in section 3.9 that "the clock input should not be gated off at any
+time", and the AC characteristics specify a 4MHz minimum.
+
+Entry is a serial BREAK rather than an escape byte, because the serial loader sends arbitrary
+binary and any in-band sequence would eventually turn up in a payload. A break holds the line
+low for longer than a character frame, which no data byte can do.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import termios
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from serialio import open_raw, read_available  # noqa: E402
+
+IDENT = b"68KDBG1\x00"
+REC = 8
+DEPTH = 256
+
+FC = {0b001: "user data", 0b010: "user prog", 0b101: "sv data", 0b110: "sv prog",
+      0b111: "cpu space"}
+
+
+def attach(fd, retries=3):
+    """A break puts the FPGA in debug mode; '?' proves it answered."""
+    for _ in range(retries):
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        termios.tcsendbreak(fd, 0)
+        time.sleep(0.05)
+        termios.tcflush(fd, termios.TCIFLUSH)
+        got = command(fd, b"?", 8, timeout=1.5)
+        if got == IDENT:
+            return True
+        # Not the debugger answering: most likely the CPU echoing. Try again.
+    return False
+
+
+def command(fd, out, nreply, timeout=3.0):
+    os.write(fd, out)
+    termios.tcdrain(fd)
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(buf) < nreply and time.monotonic() < deadline:
+        chunk = read_available(fd)
+        if chunk:
+            buf += chunk
+        else:
+            time.sleep(0.001)
+    return bytes(buf)
+
+
+def ack(fd, out, what):
+    r = command(fd, out, 1)
+    if r != b"+":
+        sys.exit(f"{what}: expected an ack, got {r!r}")
+
+
+def show_state(fd):
+    r = command(fd, b"g", 10)
+    if len(r) != 10:
+        sys.exit(f"state: short reply {r!r}")
+    flags, fc = r[0], r[1] & 7
+    addr = (r[2] << 16) | (r[3] << 8) | r[4]
+    data = (r[5] << 8) | r[6]
+    wait = r[7] & 7
+    traced = (r[8] << 8) | r[9]
+    # A running CPU's bus changes while these ten bytes are being read one at a time, so the
+    # fields below are only coherent when frozen. Say so rather than printing a blend.
+    print(f"  {'FROZEN' if flags & 0x10 else 'running (fields below are a moving bus, not a snapshot)'}"
+          f"  cycle={'active' if flags & 0x01 else 'idle'}"
+          f"  {'read' if flags & 0x08 else 'WRITE'}"
+          f"  /UDS={'1' if flags & 0x04 else '0'}"
+          f"  /LDS={'1' if flags & 0x02 else '0'}")
+    print(f"  A=${addr:06X}  D=${data:04X}  FC={fc:03b} ({FC.get(fc, '?')})"
+          f"  settle={wait}  cycles traced={traced}")
+    return flags & 0x10
+
+
+def disassembly(elfs, objdump):
+    """address -> text, from objdump, so instruction fetches in the trace can be named."""
+    table = {}
+    for elf in elfs:
+        try:
+            out = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf],
+                                 capture_output=True, text=True, check=True).stdout
+        except Exception as e:
+            print(f"  (could not disassemble {elf}: {e})", file=sys.stderr)
+            continue
+        for line in out.splitlines():
+            line = line.rstrip()
+            if ":\t" in line:
+                a, _, text = line.partition(":\t")
+                try:
+                    table[int(a.strip(), 16)] = text.strip()
+                except ValueError:
+                    pass
+    return table
+
+
+def show_trace(fd, elfs, objdump, limit):
+    r = command(fd, b"t", 2 + DEPTH * REC, timeout=25.0)
+    if len(r) < 2:
+        sys.exit(f"trace: short reply {r!r}")
+    total = (r[0] << 8) | r[1]
+    body = r[2:]
+    n = len(body) // REC
+    print(f"  {total} cycles traced in total; the ring holds the last {min(n, DEPTH)}")
+    table = disassembly(elfs, objdump) if elfs else {}
+
+    recs = []
+    for i in range(n):
+        f, fc, seq, a2, a1, a0, d1, d0 = body[i * REC:(i + 1) * REC]
+        recs.append(dict(flags=f, fc=fc & 7, seq=seq,
+                         addr=(a2 << 16) | (a1 << 8) | a0, data=(d1 << 8) | d0))
+    # Records written before anything was captured read back as zeros; drop that dead prefix.
+    while recs and recs[0]["addr"] == 0 and recs[0]["fc"] == 0 and recs[0]["data"] == 0:
+        recs.pop(0)
+    if limit:
+        recs = recs[-limit:]
+
+    print(f"  {'seq':>4} {'addr':>8} {'data':>6}  sz  dir  space        instruction")
+    for rc in recs:
+        rd = bool(rc["flags"] & 0x08)
+        uds = bool(rc["flags"] & 0x04)
+        lds = bool(rc["flags"] & 0x02)
+        size = {(False, False): "w", (False, True): "hi", (True, False): "lo"}.get(
+            (uds, lds), "--")
+        note = ""
+        if rc["fc"] in (0b010, 0b110):
+            note = table.get(rc["addr"], "")
+            if not note:
+                note = "(fetch)"
+        mark = "<<<" if rc["flags"] & 0x10 else "   "
+        print(f"  {rc['seq']:>4} ${rc['addr']:06X} ${rc['data']:04X} {size:>3} "
+              f"{'rd ' if rd else 'WR '} {FC.get(rc['fc'], '?'):<12} {note} {mark}")
+
+
+def set_watch(fd, addr, mask, on_write, on_read, enable=True):
+    flags = (1 if on_write else 0) | (2 if on_read else 0) | (0x80 if enable else 0)
+    payload = bytes([ord("w"),
+                     (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
+                     (mask >> 16) & 0xFF, (mask >> 8) & 0xFF, mask & 0xFF,
+                     flags])
+    ack(fd, payload, "watch")
+    kinds = ",".join(k for k, v in (("write", on_write), ("read", on_read)) if v)
+    print(f"  watching ${addr:06X} mask ${mask:06X} on {kinds or 'nothing'}"
+          f" ({'armed' if enable else 'disarmed'})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["ident", "state", "halt", "run", "step", "watch",
+                                    "trace", "catch", "detach"])
+    ap.add_argument("arg", nargs="?", help="step count, or watch/catch address in hex")
+    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument("--mask", default="FFFFFF", help="hex address mask, default exact match")
+    ap.add_argument("--write", action="store_true", help="watch writes")
+    ap.add_argument("--read", action="store_true", help="watch reads")
+    ap.add_argument("--elf", action="append", default=[],
+                    help="ELF to name instruction fetches from; repeatable")
+    ap.add_argument("--objdump", default="m68k-linux-gnu-objdump")
+    ap.add_argument("--limit", type=int, default=40, help="trace records to print")
+    ap.add_argument("--wait", type=float, default=20.0, help="seconds to wait in catch")
+    args = ap.parse_args()
+
+    fd = open_raw(args.port)
+    try:
+        if not attach(fd):
+            sys.exit("the FPGA debugger did not answer a break -- is this bitstream built with "
+                     "the debug unit, and is the board powered?")
+        if args.cmd == "ident":
+            print("  attached: 68KDBG1")
+        elif args.cmd == "state":
+            show_state(fd)
+        elif args.cmd == "halt":
+            ack(fd, b"h", "halt"); show_state(fd)
+        elif args.cmd == "run":
+            ack(fd, b"r", "run"); print("  running")
+        elif args.cmd == "step":
+            n = int(args.arg or "1")
+            if n == 1:
+                ack(fd, b"s", "step")
+            else:
+                ack(fd, bytes([ord("S"), (n >> 8) & 0xFF, n & 0xFF]), "step")
+            show_state(fd)
+        elif args.cmd == "watch":
+            if not args.arg:
+                sys.exit("watch needs an address")
+            set_watch(fd, int(args.arg, 16), int(args.mask, 16),
+                      args.write or not args.read, args.read)
+        elif args.cmd == "trace":
+            show_trace(fd, args.elf, args.objdump, args.limit)
+        elif args.cmd == "detach":
+            ack(fd, b"x", "detach"); print("  UART handed back to the CPU")
+        elif args.cmd == "catch":
+            # The whole point of the thing: arm, let it run, and dump what led to the write.
+            if not args.arg:
+                sys.exit("catch needs an address")
+            set_watch(fd, int(args.arg, 16), int(args.mask, 16),
+                      args.write or not args.read, args.read)
+            ack(fd, b"r", "run")
+            print(f"  running; waiting up to {args.wait:.0f}s for the watchpoint")
+            deadline = time.monotonic() + args.wait
+            hit = False
+            while time.monotonic() < deadline:
+                r = command(fd, b"g", 10, timeout=1.0)
+                if len(r) == 10 and r[0] & 0x10:
+                    hit = True
+                    break
+                time.sleep(0.05)
+            if not hit:
+                print("  no hit; the CPU is still running")
+                show_state(fd)
+            else:
+                print("  HIT -- frozen on the offending cycle:")
+                show_state(fd)
+                print("  the cycles that led here, oldest first:")
+                show_trace(fd, args.elf, args.objdump, args.limit)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    main()

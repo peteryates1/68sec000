@@ -725,3 +725,55 @@ The long-filename bug is untouched by this and remains disabled.
 instruction from outside the CPU, and both remaining mysteries -- the LFN failure and whatever
 underlies this one -- are writes that software instrumentation has not been able to catch in the
 act. The bus-spy infrastructure already exists to build it on.
+
+## Building the debugger: the three things that had to be measured
+
+All three were wrong on the first attempt and all three are the kind of detail no amount of
+reading the RTL would have caught.
+
+**1. The command parser executed the previous command.** `dbgCmd` is a register, and assigning it
+and testing it in the same cycle reads its OLD value -- registers do not update until the cycle
+ends. Every command silently did whatever the one before it did, which presented as the debugger
+never answering a break at all. `dbgExec` is now a registered pulse, so execution happens one
+cycle later with `dbgCmd` and the argument bytes settled.
+
+**2. `readAsync` on the trace ring would not fit.** 256 records of 64 bits as LUTs is 16,384
+registers, and Quartus says so in as many words: "cannot convert all sets of registers into RAM
+megafunctions". This is the same `readSync` => M9K / `readAsync` => LUTs lesson the boot ROM
+taught, and the one-cycle latency costs nothing because `dbgSent` only advances when a byte is
+handed to the transmitter -- once every 87us, which is over 4000 clk50 ticks.
+
+**3. Where in the bus cycle to capture, which took two goes.** At 6.25MHz a clock is 160ns: /AS
+falls at S2 and rises at S7, so it is low for about 400ns of the 640ns cycle and `cycleActive`,
+two BufferCC stages behind it, is true for about 20 ticks of clk50.
+
+- Tick 6, which the bus spy uses, is **too early for a write**: the 68000 asserts /UDS and /LDS a
+  full clock after /AS, so both read as deasserted and a byte write is indistinguishable from a
+  word one. The first working trace showed exactly that -- `--` in the size column.
+- Tick 20 fixed the strobes and then traced almost nothing, because 20 is the very end of the
+  window and most cycles never reach it. The symptom was a trace containing one record: the
+  stalled cycle, which is held indefinitely and therefore always reaches any count.
+- Tick 12 is the middle, and correct.
+
+`waitCount` cannot be used for this at all -- it is 3 bits and saturates at 7, i.e. 140ns.
+
+**Also worth knowing:** `x` (detach) must not clear `dbgMode` in the same cycle it schedules its
+acknowledgement, because the send is gated on `dbgMode` and the host then sees the detach fail.
+The exit is deferred until the last byte has drained.
+
+## Why /DTACK and not the clock
+
+Worth recording because the obvious approach is wrong and the documentation is explicit. From the
+M68000 Family User's Manual, §3.9 CLOCK (CLK):
+
+> "The clock input should not be gated off at any time, and the clock signal must conform to
+> minimum and maximum pulse-width times listed in Section 10 Electrical Characteristics."
+
+And §10 gives `Frequency of Operation` as 4.0-8.0, 4.0-10.0, 4.0-12.5, 8.0-16.7 and 8.0-20.0 MHz
+across the speed grades -- a **non-zero minimum**, so the part is not specified for a stopped
+clock. The 68SEC000 is reportedly fully static (Wikipedia, citing an unseen source; NXP's
+datasheet URL 404s and the mirrors are blocked), but nothing in a primary source was found to
+confirm it, so the design does not depend on it.
+
+Withholding /DTACK is in-spec, documented, and better anyway: the CPU stalls mid-cycle with the
+address, data, FC and strobes held stable, so the state is there to be read.

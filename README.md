@@ -463,6 +463,68 @@ returned
 7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are **disabled
 because of an open bug**, characterised in `docs/board-notes.md`.
 
+## A hardware debugger in the FPGA
+
+The FPGA generates the CPU's clock and terminates every one of its bus cycles, which makes it
+the right place for a debugger: it can stop the CPU between cycles, watch every address it
+touches and keep a history -- none of which the CPU can be asked to do about itself, and all of
+which keep working when the CPU is wedged. That last point is what motivated it, after a string
+of bugs where every software probe added moved the symptom.
+
+**Stopping is done by withholding `/DTACK`, not by gating the clock.** The 68000 inserts wait
+states for as long as `/DTACK` is absent, so the CPU freezes *inside* the cycle it has already
+started, with the address, data, `FC` and strobes all still on the bus. Gating the clock would be
+out of spec: the M68000 user's manual says in §3.9 that "the clock input should not be gated off
+at any time", and the AC characteristics specify a **4 MHz minimum**, not DC. (The 68SEC000 is
+reportedly fully static, but NXP's datasheet URL 404s and the family manual says otherwise, so
+the design does not rely on it.)
+
+**Entry is a serial BREAK**, not an escape byte. The serial loader sends arbitrary binary, so any
+in-band sequence would eventually turn up in a payload; a break holds the line low for longer
+than a character frame, which no data byte can do, and `tcsendbreak()` sends one. While the
+debugger is attached the FPGA owns the UART -- safe, because the CPU is frozen -- and `detach`
+hands it back.
+
+```
+tools/busdbg.py state | halt | run | step [n] | trace | detach
+tools/busdbg.py watch 110002 --write
+tools/busdbg.py catch 110002 --write --elf firmware/dos/dos.elf
+```
+
+### What it looks like
+
+Armed on a write to `$110002`, then the monitor was asked to `D 110002 A5`:
+
+```
+  FROZEN  cycle=active  WRITE  /UDS=0  /LDS=1
+  A=$110002  D=$A5A5  FC=101 (sv data)  settle=7
+
+   seq     addr   data  sz  dir  space        instruction
+    98 $E00700 $4E75   w rd  sv prog      rts
+    99 $E00702 $0C02   w rd  sv prog      cmpib #48,%d2
+   100 $17FFFC $00E0   w rd  sv data
+   101 $17FFFE $02DC   w rd  sv data
+   102 $E002DC $4A41   w rd  sv prog      tstw %d1
+   103 $E002DE $6700   w rd  sv prog      beqw e0022a <cmd_err>
+   105 $E002E2 $14C0   w rd  sv prog      moveb %d0,%a2@+
+   107 $110002 $A5A5  hi WR  sv data       <<<
+```
+
+The CPU is frozen on the offending cycle and the trace **names the instruction that did it** --
+`moveb %d0,%a2@+` is `cmd_d`'s deposit -- with the `rts` and the stack pops above it, so the
+call path is legible too. That works because `FC2-0` is captured: supervisor program fetches are
+looked up in a disassembly of whichever ELF you point `--elf` at, and data accesses are left
+alone.
+
+### Cost and limits
+
+746 logic elements (12% of the device), 29% of M9K for a 256-cycle ring, and 5.9 ns of setup
+slack at 50 MHz. Granularity is **bus cycles, not clocks**, so a long instruction's internal
+computation is not stepped and register-only operations are invisible. It also does not read
+memory: that would mean driving the address bus, so `cpuA` would have to become bidirectional --
+real contention risk on this board -- and the monitor reads memory perfectly well while the CPU
+runs.
+
 ## The DOS
 
 A single-tasking shell that runs programs off the card, built as a **loaded image rather than ROM

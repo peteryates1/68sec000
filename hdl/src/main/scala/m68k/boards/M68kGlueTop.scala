@@ -221,12 +221,20 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val vecWrite = cycleActive && !rwN && lowRegion && ramAtZero && !vecOpen &&
                    io.cpuA < U(0x400, 24 bits)
 
+    // Driven by the debug unit below. Declared here because /DTACK is assigned next and the
+    // whole mechanism is withholding it: the 68000 inserts wait states for as long as /DTACK is
+    // absent, which freezes the CPU mid-cycle with the address, data, FC and strobes all still
+    // on the bus. That is documented asynchronous bus behaviour -- unlike gating the clock,
+    // which the M68000 user's manual explicitly warns against (section 3.9) and which the AC
+    // characteristics forbid anyway by specifying a 4MHz minimum.
+    val dbgStall = Bool()
+
     // Unmapped addresses are acknowledged too, rather than left to time out into /BERR. With no
     // bus-error handler in the firmware yet, a hang is harder to diagnose than a read of $FFFF,
     // and this way a mistyped monitor address cannot wedge the board. A protected write is the
     // one case that is deliberately NOT acknowledged: /BERR goes out instead, and /DTACK is
     // withheld so the CPU takes the bus error rather than seeing both at once.
-    io.cpuDtackN := !(cycleActive && ready && !vecWrite)
+    io.cpuDtackN := !(cycleActive && ready && !vecWrite && !dbgStall)
     io.cpuBerrN  := !(vecWrite && ready)
 
     // ---- SRAM strobes ----
@@ -265,7 +273,13 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val txData  = Reg(Bits(8 bits)) init 0
     val txBusy  = Reg(Bool()) init False
 
-    uartCtrl.io.read.ready   := !rxReady
+    val dbgMode   = Reg(Bool()) init False   // the debugger owns the UART
+    val dbgRxValid = Bool()
+    val dbgRxByte  = Bits(8 bits)
+
+    // In debug mode the received byte goes to the command parser instead of the CPU's register,
+    // and `ready` is unconditional so a command is never held up by a byte the CPU never read.
+    uartCtrl.io.read.ready   := dbgMode ? True | !rxReady
     uartCtrl.io.write.valid  := txBusy
     uartCtrl.io.write.payload := txData
 
@@ -395,12 +409,251 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // After the consume above, so a byte arriving in the same tick as a read is kept rather than
     // dropped. (uartCtrl.io.read.ready gating means they cannot actually coincide, but the
     // ordering should not be the thing holding that together.)
-    when(uartCtrl.io.read.fire) {
+    dbgRxValid := uartCtrl.io.read.fire && dbgMode
+    dbgRxByte  := uartCtrl.io.read.payload
+    when(uartCtrl.io.read.fire && !dbgMode) {
       rxData  := uartCtrl.io.read.payload
       rxReady := True
     }
 
     val uartStatus = B(0, 6 bits) ## txBusy ## rxReady
+
+    // ---- hardware debugger ----
+    //
+    // The FPGA generates the CPU's clock and terminates every one of its bus cycles, which makes
+    // it the natural place for a debugger: it can stop the CPU between bus cycles, watch every
+    // address it touches, and keep a history -- none of which the CPU can be asked to do about
+    // itself, and all of which stay true when the CPU is wedged.
+    //
+    // Entry is a serial BREAK rather than an escape byte, and that matters: the serial loader
+    // sends arbitrary binary, so any in-band escape sequence would eventually appear in a
+    // payload. A break holds the line low for longer than a character frame, which no data byte
+    // can do, and the host sends one with tcsendbreak().
+    //
+    // What it does NOT do is read memory. That would mean driving the address bus, so cpuA would
+    // have to become bidirectional -- real contention risk on this board -- and it is not needed:
+    // the monitor reads memory perfectly well while the CPU is running.
+
+    // Break detection. At 115200 a bit is 8.68us = 434 ticks of clk50, and the longest a valid
+    // frame can hold the line low is 9 bits (start plus eight zero data bits) = 3906 ticks.
+    // 6000 is comfortably past that and comfortably inside a 10-bit break.
+    val rxdLow   = Reg(UInt(13 bits)) init 0
+    val rxdSync  = BufferCC(io.rxd, init = True)
+    when(!rxdSync) {
+      when(rxdLow =/= U(6000, 13 bits)) { rxdLow := rxdLow + 1 }
+    } otherwise {
+      rxdLow := 0
+    }
+    val breakSeen = rxdLow === U(6000, 13 bits)
+    when(breakSeen) { dbgMode := True }
+
+    // Freeze and step. `stepLeft` is a budget of bus cycles the CPU may still complete; when it
+    // reaches zero and `freeze` is set, /DTACK stops arriving and the CPU waits in the cycle it
+    // has already started -- so the bus still shows what it was doing when it stopped.
+    val freeze   = Reg(Bool()) init False
+    val stepLeft = Reg(UInt(16 bits)) init 0
+    val asNPrev  = RegNext(asN) init True
+    val cycleEnd = asN && !asNPrev
+    when(cycleEnd && stepLeft =/= 0) { stepLeft := stepLeft - 1 }
+    dbgStall := freeze && stepLeft === 0
+
+    // Watchpoint. Compared while the cycle is settling and well before the CPU samples /DTACK
+    // at the end of S4, so a hit freezes the CPU ON the offending cycle rather than after it.
+    val wpAddr  = Reg(UInt(24 bits)) init 0
+    val wpMask  = Reg(UInt(24 bits)) init 0
+    val wpWrite = Reg(Bool()) init False
+    val wpRead  = Reg(Bool()) init False
+    val wpOn    = Reg(Bool()) init False
+    val wpHit   = cycleActive && ready && wpOn && porDone &&
+                  ((io.cpuA & wpMask) === (wpAddr & wpMask)) &&
+                  ((!rwN && wpWrite) || (rwN && wpRead))
+    when(wpHit) { freeze := True }
+
+    // Trace ring. 256 cycles of 8 bytes, captured 120ns into each cycle for the same reason the
+    // bus spy does: the 68000 asserts /UDS and /LDS a clock after /AS on a write, and the data
+    // bus is only meaningful once whoever is answering has driven it.
+    val trDepth = 256
+    val trMem   = Mem(Bits(64 bits), trDepth)
+    val trWr    = Reg(UInt(8 bits)) init 0
+    val trCount = Reg(UInt(16 bits)) init 0
+    val trSeq   = Reg(UInt(8 bits)) init 0
+    val trFlags = B(0, 3 bits) ## dbgStall ## rwN ## udsN ## ldsN ## False
+    val trFc    = B(0, 5 bits) ## io.cpuFc
+    // 8 bytes exactly: flags, fc, seq, A23-16, A15-8, A7-0, D15-8, D7-0. The sequence byte pads
+    // the record to a power of two -- which is what lets the host index it with a shift instead
+    // of a divide -- and earns its place by letting the host see that records are contiguous.
+    val trRec   = trFlags ## trFc ## trSeq.asBits ## io.cpuA.asBits ## io.cpuD
+    // WHERE in the cycle to capture, which took two attempts to get right and is worth the
+    // arithmetic. At 6.25MHz a clock is 160ns: /AS falls at S2 and rises at S7, so it is low for
+    // about 400ns of the 640ns cycle, and `cycleActive` -- two BufferCC stages behind it -- is
+    // true for about 20 ticks of clk50.
+    //
+    // On a write the 68000 asserts /UDS and /LDS a full clock AFTER /AS and drives the data
+    // later still, so capturing at tick 6 (what the bus spy uses) reports both strobes
+    // deasserted and cannot tell a byte write from a word one -- which is exactly what the
+    // first working trace showed. Capturing at tick 20 fixed the strobes and then traced almost
+    // nothing, because 20 is the very end of the window and most cycles never reach it.
+    //
+    // Tick 12 is the middle: comfortably after the strobes appear and comfortably before /AS
+    // releases. `waitCount` cannot be used for this at all -- it is 3 bits and saturates at 7.
+    val capCnt = Reg(UInt(5 bits)) init 0
+    when(cycleActive) {
+      when(capCnt =/= U(capCnt.maxValue)) { capCnt := capCnt + 1 }
+    } otherwise {
+      capCnt := 0
+    }
+    val trCap   = cycleActive && capCnt === 12 && porDone
+    when(trCap) {
+      trMem.write(trWr, trRec)
+      trWr  := trWr + 1
+      trSeq := trSeq + 1
+      when(trCount =/= U(trCount.maxValue)) { trCount := trCount + 1 }
+    }
+
+    // Command parser. Commands are one byte, some followed by a fixed number of argument bytes;
+    // every command answers, so the host is never left guessing whether one was seen.
+    val CMD_IDENT = 0x3F  // '?'  -> 8 bytes of identity
+    val CMD_HALT  = 0x68  // 'h'
+    val CMD_RUN   = 0x72  // 'r'
+    val CMD_STEP  = 0x73  // 's'  one bus cycle
+    val CMD_STEPN = 0x53  // 'S'  + 2 bytes, big-endian count
+    val CMD_STATE = 0x67  // 'g'  -> 10 bytes of current bus state
+    val CMD_WATCH = 0x77  // 'w'  + 7 bytes: addr[3], mask[3], flags
+    val CMD_TRACE = 0x74  // 't'  -> 2 bytes count then 256 records
+    val CMD_EXIT  = 0x78  // 'x'  hand the UART back to the CPU
+
+    val dbgCmd   = Reg(Bits(8 bits)) init 0
+    val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 7)
+    val dbgNeed  = Reg(UInt(4 bits)) init 0
+    val dbgIdx   = Reg(UInt(3 bits)) init 0
+    val dbgSend  = Reg(UInt(12 bits)) init 0   // bytes still to send
+    val dbgSent  = Reg(UInt(12 bits)) init 0   // index of the next byte
+    // A REGISTERED pulse, not a combinational one, and the distinction is the whole command
+    // parser working or not. `dbgCmd` is a register: assigning it and testing it in the same
+    // cycle reads the PREVIOUS command, because registers do not update until the cycle ends.
+    // Delaying execution by one cycle means dbgCmd -- and, for a command with arguments,
+    // dbgArgs -- have settled by the time the switch below looks at them.
+    val dbgExec  = Reg(Bool()) init False
+    val dbgExit  = Reg(Bool()) init False   // leave debug mode once the ack has drained
+    dbgExec := False
+
+    val argCount = UInt(4 bits)
+    argCount := 0
+    when(dbgRxByte === B(CMD_STEPN, 8 bits)) { argCount := 2 }
+    when(dbgRxByte === B(CMD_WATCH, 8 bits)) { argCount := 7 }
+
+    when(dbgRxValid) {
+      when(dbgNeed =/= 0) {
+        dbgArgs(dbgIdx) := dbgRxByte
+        dbgIdx  := dbgIdx + 1
+        dbgNeed := dbgNeed - 1
+        when(dbgNeed === 1) { dbgExec := True }
+      } otherwise {
+        dbgCmd := dbgRxByte
+        dbgIdx := 0
+        dbgNeed := argCount
+        when(argCount === 0) { dbgExec := True }
+      }
+    }
+
+    // Executing a command: its side effect, and how many bytes it answers with.
+    when(dbgExec) {
+      dbgSent := 0
+      dbgSend := 1                                   // the default answer is a one-byte ack
+      switch(dbgCmd) {
+        is(B(CMD_IDENT, 8 bits)) { dbgSend := 8 }
+        is(B(CMD_HALT,  8 bits)) { freeze := True;  stepLeft := 0 }
+        is(B(CMD_RUN,   8 bits)) { freeze := False; stepLeft := 0 }
+        is(B(CMD_STEP,  8 bits)) { freeze := True;  stepLeft := 1 }
+        is(B(CMD_STEPN, 8 bits)) { freeze := True
+                                   stepLeft := (dbgArgs(0) ## dbgArgs(1)).asUInt }
+        is(B(CMD_STATE, 8 bits)) { dbgSend := 10 }
+        is(B(CMD_WATCH, 8 bits)) {
+          wpAddr  := (dbgArgs(0) ## dbgArgs(1) ## dbgArgs(2)).asUInt
+          wpMask  := (dbgArgs(3) ## dbgArgs(4) ## dbgArgs(5)).asUInt
+          wpWrite := dbgArgs(6)(0)
+          wpRead  := dbgArgs(6)(1)
+          wpOn    := dbgArgs(6)(7)
+        }
+        is(B(CMD_TRACE, 8 bits)) { dbgSend := 2 + trDepth * 8 }
+        // Not `dbgMode := False` here: that would stop the response being sent, because the
+        // push below is gated on dbgMode, and the host would see the detach fail. The exit is
+        // deferred until the ack has actually gone out.
+        is(B(CMD_EXIT,  8 bits)) { dbgExit := True; freeze := False; stepLeft := 0 }
+      }
+    }
+
+    // Response bytes. One mux over the send index, the same shape the bus spy uses -- the
+    // alternative is a FIFO and a DMA engine for something that is never more than 2KB.
+    val ident = Seq(0x36, 0x38, 0x4B, 0x44, 0x42, 0x47, 0x31, 0x00) // "68KDBG1\0"
+    val trOff = dbgSent - 2
+    // readSync, not readAsync, and for the reason this project learned the hard way: measured on
+    // this device a registered read infers M9K while an asynchronous one becomes LUTs, and 256
+    // records of 64 bits as LUTs is 16,384 registers -- which Quartus rejects outright with
+    // "cannot convert all sets of registers into RAM megafunctions".
+    //
+    // The one-cycle latency costs nothing here. `dbgSent` only advances when a byte is actually
+    // handed to the transmitter, which at 115200 is once every 87us -- more than 4000 clk50
+    // ticks -- so the registered read has long since settled by the time the byte is needed.
+    //
+    // Reading from trWr forwards delivers the ring oldest-first, which is the order the host
+    // wants: the last record before the freeze is then the final one in the dump.
+    val trRead = trMem.readSync((trWr + (trOff >> 3).resized).resized)
+    val trSel  = trOff(2 downto 0)
+
+    val dbgByte = Bits(8 bits)
+    dbgByte := B(0x2B, 8 bits)   // '+', the ack
+    switch(dbgCmd) {
+      is(B(CMD_IDENT, 8 bits)) {
+        for ((c, i) <- ident.zipWithIndex)
+          when(dbgSent === i) { dbgByte := B(c, 8 bits) }
+      }
+      is(B(CMD_STATE, 8 bits)) {
+        when(dbgSent === 0) { dbgByte := B(0, 3 bits) ## dbgStall ## rwN ## udsN ## ldsN ## cycleActive }
+        when(dbgSent === 1) { dbgByte := B(0, 5 bits) ## io.cpuFc }
+        when(dbgSent === 2) { dbgByte := io.cpuA(23 downto 16).asBits }
+        when(dbgSent === 3) { dbgByte := io.cpuA(15 downto 8).asBits }
+        when(dbgSent === 4) { dbgByte := io.cpuA(7 downto 0).asBits }
+        when(dbgSent === 5) { dbgByte := io.cpuD(15 downto 8) }
+        when(dbgSent === 6) { dbgByte := io.cpuD(7 downto 0) }
+        when(dbgSent === 7) { dbgByte := B(0, 5 bits) ## waitCount.asBits }
+        when(dbgSent === 8) { dbgByte := trCount(15 downto 8).asBits }
+        when(dbgSent === 9) { dbgByte := trCount(7 downto 0).asBits }
+      }
+      is(B(CMD_TRACE, 8 bits)) {
+        when(dbgSent === 0) { dbgByte := trCount(15 downto 8).asBits }
+        when(dbgSent === 1) { dbgByte := trCount(7 downto 0).asBits }
+        when(dbgSent >= 2) {
+          switch(trSel) {
+            is(0) { dbgByte := trRead(63 downto 56) }
+            is(1) { dbgByte := trRead(55 downto 48) }
+            is(2) { dbgByte := trRead(47 downto 40) }
+            is(3) { dbgByte := trRead(39 downto 32) }
+            is(4) { dbgByte := trRead(31 downto 24) }
+            is(5) { dbgByte := trRead(23 downto 16) }
+            is(6) { dbgByte := trRead(15 downto 8) }
+            is(7) { dbgByte := trRead(7 downto 0) }
+          }
+        }
+      }
+    }
+
+    // Push the response out. Last assignment wins over the CPU's own write to the data register
+    // above, which is what gives the debugger the transmitter -- and the CPU is frozen while
+    // this is happening anyway.
+    when(dbgMode && dbgSend =/= 0 && !txBusy) {
+      txData  := dbgByte
+      txBusy  := True
+      dbgSent := dbgSent + 1
+      dbgSend := dbgSend - 1
+    }
+
+    // The deferred half of 'x': hand the UART back only once the last byte has been handed to
+    // the transmitter and shifted out, so the host sees its acknowledgement.
+    when(dbgExit && dbgSend === 0 && !txBusy) {
+      dbgMode := False
+      dbgExit := False
+    }
 
     // ---- bus spy (diagnostic builds only) ----
     if (spy) {
