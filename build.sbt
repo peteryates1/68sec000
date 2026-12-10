@@ -108,6 +108,8 @@ lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as
 lazy val rdtestApp = taskKey[Unit]("build firmware/dosapps/rdtest.c")
 lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
 lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
+lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
+lazy val test68k   = taskKey[Unit]("build and run the on-board test suites on the board")
 lazy val dosApp = taskKey[File]("build firmware/dosapps/cat.c into a DOS program")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
@@ -357,7 +359,13 @@ cDemo := {
 // -nostdlib keeps the Linux startup files and libc out, which is why firmware/dos/minilibc.c
 // exists: GCC emits calls to memcpy and memset of its own accord, so they would be needed even
 // if FatFs did not ask for them.
-val m68kCFlags = Seq("-m68000", "-Os", "-fno-expensive-optimizations", "-funsigned-char",
+// -fno-jump-tables is a verification decision, not a performance one. A switch compiled to a
+// jump table puts 16-bit offsets in .text, and objdump disassembles them linearly as
+// instructions -- so check68000.py sees plausible-looking 68020 opcodes that are really table
+// data. That has produced a false positive twice now, each time sending a hunt after a compiler
+// bug that did not exist. Comparison chains cost a little speed and make the static check sound.
+val m68kCFlags = Seq("-m68000", "-O0", "-fno-expensive-optimizations", "-funsigned-char",
+                     "-fno-jump-tables",
                      "-ffreestanding", "-nostdlib", "-fno-builtin", "-fno-pic",
                      "-fomit-frame-pointer")
 
@@ -462,6 +470,35 @@ sdSoak := {
              Seq("../dos/cstart.S"),
              Seq("sweep", "../dos/sd_spi", "../dos/con", "../dos/minilibc", "../dos/m68kdiv"),
              "../dos/dos.ld", "soak", streams.value.log)
+}
+
+// One image per suite, on purpose. A failure in one layer then cannot take the others down
+// with it, and each image links only the layer it is testing -- t_sram pulls in no SD code at
+// all, so a result from it cannot be blamed on the card.
+tests68k := {
+  val base = (ThisBuild / baseDirectory).value
+  val dir  = base / "firmware" / "tests"
+  val log  = streams.value.log
+  val common = Seq("t", "../dos/con", "../dos/minilibc", "../dos/m68kdiv")
+  def suite(name: String, extra: Seq[String]): Unit =
+    buildM68kC(base, dir, m68kPrefix.value, Seq("-I../dos", "-I../dos/lib/fatfs"),
+               Seq("../dos/cstart.S"), Seq("t_" + name) ++ common ++ extra,
+               "../dos/dos.ld", "t_" + name, log)
+
+  suite("sram",  Seq())
+  suite("sd",    Seq("../dos/sd_spi"))
+  suite("fatfs", Seq("../dos/sd_spi", "../dos/diskio",
+                     "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
+}
+
+test68k := {
+  tests68k.value
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  log.info("running the suites on the board")
+  val rc = Process(Seq("python3", "-I", "-B", "tools/runtests.py"), base) !
+    ProcessLogger(l => log.info(l), l => log.warn(l))
+  if (rc != 0) sys.error(s"on-board tests failed (exit $rc)")
 }
 
 // Separate from dosApp so cat.c stays byte-identical: instrumenting the program under test is

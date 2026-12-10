@@ -1311,3 +1311,103 @@ engine.
 keeps using the `SPI_FAST` bit at 3.125MHz, so the standalone boot path is unaffected. Left as a
 decision rather than taken, because the SD boot is load-bearing for standalone operation and a
 throughput gain is not worth spending that risk without being asked.
+
+## Tests, by layer, now that bring-up is over
+
+The project's failure mode has changed. The bugs left are intermittent and layout-sensitive, and
+this project has twice declared one fixed on a three-run sample and been wrong. What is needed is
+not "it worked when I tried it" but a stated number of trials with a stated failure count, per
+layer, repeatable after every change.
+
+```
+sbt tests68k     build the suites
+sbt test68k      build them and run them on the board
+tools/runtests.py [suite ...]        run them directly
+tools/soaktest.py cat --runs 12      failure RATE of a DOS program
+```
+
+One image per suite, deliberately: a failure in one layer cannot take the others down with it,
+and each image links only the layer it tests -- `t_sram` pulls in no SD code at all, so a result
+from it cannot be blamed on the card. Each suite's last line is machine-readable, so the runner
+is usable as a gate:
+
+```
+RESULT <suite> pass=<n> fail=<m>
+```
+
+`t.h` provides `t_check`, `t_checku` (which prints both values when they differ) and a soak pair,
+`t_soak`/`t_soak_end`, that turns many trials into one pass/fail with the rate printed -- so an
+intermittent fault reads as "3 bad of 50" rather than as a suite that sometimes passes.
+
+| suite | layer | result |
+|---|---|---|
+| `sram` | access widths, big-endian byte order, read-modify-write, address-as-data and its inverse, a byte walk | 13 checks, 0 failed |
+| `sd` | driver contract: init, idempotent re-init, capacity sanity, 60 reads of one block and 16 scattered ones all CRC-valid and identical, a read past the end failing cleanly | 11 checks, 0 failed |
+| `fatfs` | our port: diskio glue, ffconf, and the 68000 code GCC makes of it | **crashes in f_stat** |
+
+### The suite found a bug on its first run: f_stat
+
+```
+   .. f_mount
+   .. f_stat
+BUS/ADDRESS ERROR v=03 sr=2700 pc=00102DC0 addr=0017FFAB on a read fc=5
+```
+
+100% reproducible, and `f_mount` completes first. The faulting address is **odd and in the stack
+region**, and the stacked instruction register is `$4A6F`, TST.W with `(d16,A7)` addressing. The
+PC lands in `cmp_lfn`.
+
+**Why it was never seen before:** the shell uses `f_opendir`/`f_readdir` and `f_open`, and never
+calls `f_stat` at all. It is an untested path, which is exactly the hole a layered suite is for.
+
+The analysis is not finished, and one line of it has to be retracted -- see below. What is solid:
+the image in SRAM is byte-identical to the ELF (`M 102DB8` matches, after a checksum-verified
+load), so this is not corruption of the loaded code; and `tst.w %sp@(6)` against an even SP
+cannot produce an odd address, so either the faulting instruction is not the one at `$102DBE` or
+SP was not what the exception frame implies.
+
+### The bus trace's data field is not trustworthy, and this is how that was found
+
+Chasing the above, the trace reported `$008F` as the word at `$102DC0`. The ELF and SRAM both
+hold `$0006` there. The address, FC and direction fields have matched every independent check
+made of them; the **data** field does not, on at least some cycles.
+
+This matters beyond one wrong word: an earlier validation of the trace was two consecutive dumps
+coming back byte-identical, and that was treated as sufficient. It is not. Identical dumps prove
+the READOUT is stable -- which was a real bug, fixed by freezing the ring while attached -- and
+say nothing about whether the CAPTURE is correct. The capture point was already moved twice
+(tick 6 is too early for a write's data strobes, tick 20 is past the end of most cycles) and
+tick 12 is evidently still wrong for some cycles.
+
+Until that is fixed, **the trace's addresses, function codes and directions can be relied on; its
+data words cannot**, and conclusions that rest on a data word need an independent check -- the
+monitor's `M` command being the obvious one.
+
+## -O0 against -Os: the fault is optimisation-dependent
+
+Measured on the `rdtest` path, which is the one that fails:
+
+| flags | result |
+|---|---|
+| `-Os` | 8 ok of 9 |
+| `-O0` | **58 ok of 58** |
+
+If the rate were still 1 in 9, 58 consecutive clean runs happens about 0.1% of the time, so this
+is a real difference rather than the symptom moving. It does **not** distinguish a defect in the
+optimiser's output from layout sensitivity -- `-O0` changes register allocation, frame handling
+and layout all at once -- but it does implicate the optimiser's output, which earlier notes in
+this file were too quick to rule out.
+
+`-O0` is the default for now: it costs 64% in size (21508 bytes against 13084) and a good deal of
+speed, and that is the right trade on a platform whose open bug is a crash. The actual next step
+is to bisect, `-O1` and then individual flags, which is only feasible because a 50-run soak is
+now one command.
+
+**`-fno-jump-tables` was added at the same time, and it is a verification decision rather than a
+performance one.** A switch compiled to a jump table puts 16-bit offsets in `.text`, and objdump
+disassembles them linearly as instructions, so `check68000.py` sees plausible 68020 opcodes that
+are really table data -- `oriw #29184,%a0@(2f,%d3:w:2)` in the `-O0` build, which is three table
+entries of `ff_wtoupper`'s switch. That false positive has now happened twice and both times sent
+a hunt after a compiler bug that did not exist. Comparison chains cost a little speed and make
+the static check sound. The checker also now treats the words after a `jmp %pc@(...)` as suspect
+rather than fatal, as a second line of defence.

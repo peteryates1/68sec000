@@ -52,6 +52,12 @@ ODD_DISP = re.compile(r"(move|cmpi|cmp|tst|add|sub|and|or)[wl] .*%a[0-9]@\((\d+)
 # check useless on any program containing a switch.
 SYMBOL = re.compile(r"^[0-9a-f]+ <[^>]+>:")
 UNDECODABLE = re.compile(r"^\s+[0-9a-f]+:\s+\.short")
+# A PC-relative indexed jump is a switch dispatch, and the words that follow it are the jump
+# table, not instructions. objdump disassembles them linearly and they can decode as perfectly
+# plausible 68020 opcodes -- `oriw #29184,%a0@(2f,%d3:w:2)` in one real case, which is three
+# table entries. Builds use -fno-jump-tables so this should not arise, but if it ever does the
+# findings that follow are downgraded to suspect instead of failing the build on table data.
+JUMPTABLE = re.compile(r"^\s+[0-9a-f]+:\s+.*\bjmp\s+%pc@\(")
 
 
 def main():
@@ -79,6 +85,10 @@ def main():
         if m and int(m.group(2)) % 2:
             hits.append("odd displacement:    " + line.strip())
         (suspect if desynced else bad).extend(hits)
+        # Checked AFTER the line is classified, because the jmp itself is real code -- it is the
+        # words following it that are table data.
+        if JUMPTABLE.match(line):
+            desynced = True
 
     # The raw scan needs no sync logic: it matches whole-byte encodings at the start of a line,
     # and 61ff/60ff appearing inside a jump table would be a table entry, not an instruction --
