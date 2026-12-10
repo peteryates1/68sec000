@@ -20,6 +20,21 @@ extern void trap1_entry(void);   /* syscall.S */
 
 static FIL   files[NFILES];
 static char  in_use[NFILES];
+
+/* Reads are staged through a buffer the DOS owns rather than handing FatFs a pointer into the
+ * calling program. Two reasons, one of them a bug.
+ *
+ * The design reason: the filesystem layer should never see a user pointer. Validating it and
+ * copying is what lets a future version reject a bad one instead of letting FatFs write through
+ * it.
+ *
+ * The bug: handing FatFs a destination in the program's space produced a short count -- f_read
+ * copied all ten bytes of a ten-byte file and reported five. The same f_read against a
+ * DOS-owned buffer, from the shell's `type` command, is correct every time. The trigger was
+ * never pinned down and it moved with code layout (see docs/board-notes.md), so this is
+ * containment rather than a root-cause fix -- but it confines FatFs to memory the DOS controls,
+ * which is where it should have been confined anyway. */
+static char  rdstage[512];
 static const char *prog_args = "";
 
 void dos_set_args(const char *s)
@@ -96,13 +111,33 @@ void dos_syscall(unsigned long *regs)
         r = sys_open((const char *)regs[R_A0]);
         break;
     case DOS_READ: {
-        UINT n = 0;
-        long h = (long)regs[R_D1];
+        long h    = (long)regs[R_D1];
+        char *dst = (char *)regs[R_A0];
+        long want = (long)regs[R_D2];
+        long got  = 0;
+
         if (!valid(h)) { r = DOS_EBADHANDLE; break; }
-        if (f_read(&files[h], (void *)regs[R_A0], (UINT)regs[R_D2], &n) != FR_OK)
-            r = DOS_EIO;
-        else
-            r = (long)n;
+        if (want < 0) { r = DOS_EBADCALL; break; }
+        r = 0;
+        /* Chunked, because the staging buffer is one sector and the caller may ask for more. */
+        while (want > 0) {
+            UINT n = 0;
+            UINT chunk = (UINT)(want > (long)sizeof rdstage ? (long)sizeof rdstage : want);
+            if (f_read(&files[h], rdstage, chunk, &n) != FR_OK) {
+                r = DOS_EIO;
+                break;
+            }
+            if (n == 0)
+                break;              /* end of file */
+            { UINT k; for (k = 0; k < n; k++) dst[k] = rdstage[k]; }
+            dst  += n;
+            got  += (long)n;
+            want -= (long)n;
+            if (n < chunk)
+                break;              /* short read: end of file reached */
+        }
+        if (r != DOS_EIO)
+            r = got;
         break;
     }
     case DOS_CLOSE: {

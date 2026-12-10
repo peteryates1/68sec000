@@ -680,7 +680,48 @@ Two things make a shared root cause with the long-filename bug likely: both are 
 both are layout-sensitive, and this target has already produced two independent wrong-codegen
 surprises (the bswap rewrite and libgcc's `bsr.l`).
 
-**Untried, in the order I would try them:** build `ff.c` at `-O1` or `-O0` and see whether either
-bug survives -- `-O1` was the optimisation level that produced no misaligned accesses, so it is
-the obvious suspect; then the FPGA bus watchpoint, which is the only instrument that can name a
-writing instruction from outside.
+### What the optimisation sweep actually showed
+
+`-O1` was tried, and it appeared to fix it: 3 of 3 runs correct where `-Os` crashed outright. So
+was a sweep of individual flags, rebuilding **only** `ff.c` each time:
+
+| flags on ff.c | result |
+|---|---|
+| `-Os` (baseline) | 0/3 |
+| `-O1` | 3/3 |
+| `-Os -fno-strict-aliasing` | 3/3 |
+| `-Os -fno-tree-vrp` | 3/3 |
+| `-Os -fno-ipa-sra -fno-ipa-cp -fno-ipa-icf -fno-ipa-vrp` | 3/3 |
+| `-Os -fno-store-merging` | 0/3 |
+| `-Os -fno-caller-saves` | 0/3 |
+| `-Os -fno-tree-pre -fno-code-hoisting` | 0/3 |
+
+That looks like a strict-aliasing violation, and it is **not**. Carrying
+`-fno-strict-aliasing` into the real build and retesting properly gave **1 of 8**. Every
+apparent fix in that table was a layout coincidence: each flag changes `ff.o`'s size, which
+moves everything after it. A three-run sample is far too small for a bug this layout-sensitive,
+and the table is kept here as a warning rather than as a result.
+
+The clue that did mean something came from running the same read ten times in a row: **the first
+read after loading the program succeeded and every one after it short-counted identically.**
+Combined with the shell's own `type` command being correct 100% of the time against the same
+file in the same session, the distinguishing factor was the destination -- a pointer into the
+program's space rather than into the DOS's own data.
+
+### The fix, and what it is not
+
+`DOS_READ` now reads into a 512-byte buffer the DOS owns and copies out to the caller, chunked
+so a request larger than the staging buffer still works. Ten consecutive runs correct, with
+`type` interleaved.
+
+This is **containment, not a root-cause fix**, and worth labelling as such so nobody later
+mistakes it for an explanation. What it does have going for it beyond making the symptom go away
+is that it is the right shape: the filesystem layer should never see a user pointer, and now it
+cannot.
+
+The long-filename bug is untouched by this and remains disabled.
+
+**Still untried:** the FPGA bus watchpoint. It is the only instrument that can name a writing
+instruction from outside the CPU, and both remaining mysteries -- the LFN failure and whatever
+underlies this one -- are writes that software instrumentation has not been able to catch in the
+act. The bus-spy infrastructure already exists to build it on.

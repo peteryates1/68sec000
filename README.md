@@ -516,25 +516,31 @@ assembly.
 `firmware/dosapps/cat.c` is a program for it, and the point is what it does **not** contain: no
 UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes.
 
-### Status: working except file reads
+### Status: working
 
 Verified on hardware: the shell, `dir`, `type`, `free`, `bye`, `l` (driven by the host tool),
 `go` with arguments, and the system calls `DOS_PUTC`, `DOS_PUTS`, `DOS_GETS`, `DOS_OPEN`,
-`DOS_SIZE` and `DOS_ARGS`.
+`DOS_READ`, `DOS_CLOSE`, `DOS_SIZE` and `DOS_ARGS`.
 
-**`DOS_READ` is broken** and narrowed a long way, but not fixed. What is *proven correct*:
+```
+A> go test.txt
+cat: args=[test.txt]
+handle 0, size $0000000A
+--
+Test file
+--
+done
+```
 
-- the argument passing -- a probe inside the dispatcher printed `a0=00120370 d2=00000100`,
-  exactly what the program passed;
-- the per-character output path -- ten characters through ten separate `TRAP #1` calls come out
-  as `0123456789` every time;
-- the dispatcher and the register frame -- a stubbed `DOS_READ` that copies a known string
-  instead of calling FatFs returns the right count and data reliably.
+Ten consecutive runs, with `type` interleaved, all correct.
 
-So the fault is `f_read` **called from inside the trap handler**, and it is layout-sensitive:
-adding an unrelated `puts` to the calling program changes the symptom from a short count to a
-correct read to an address error with a wild PC. That is the same signature as the long-filename
-bug recorded in `docs/board-notes.md`, which suggests one root cause rather than two.
+`DOS_READ` needed a fix, and it is honest to call it **containment rather than a root-cause
+fix**. Handing FatFs a destination pointer in the *program's* address space produced a short
+count -- `f_read` copied all ten bytes of a ten-byte file and reported five. Reads are now staged
+through a buffer the DOS owns and copied out, which is where the filesystem layer should have
+been confined anyway: it never sees a user pointer, so a future version can validate one instead
+of letting FatFs write through it. The trigger was never pinned down and it moved with code
+layout; the elimination is recorded in `docs/board-notes.md` so none of it needs repeating.
 
 ## Tasks
 

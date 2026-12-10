@@ -40,6 +40,20 @@ BRANCH = re.compile(r"\b(bsr|bra|bhi|bls|bcc|bcs|bne|beq|bvc|bvs|bpl|bmi|bge|blt
 ODD_DISP = re.compile(r"(move|cmpi|cmp|tst|add|sub|and|or)[wl] .*%a[0-9]@\((\d+)\)")
 
 
+# A switch statement compiles to a jump table placed IN .text, and objdump disassembles .text
+# linearly -- so it reads the table entries as instructions and everything after them is garbage
+# until the next symbol resyncs it. That garbage happily decodes as 68020 instructions: a real
+# build of this DOS produced a fake `bset %d0,%a4@(24,%d0:w:2)` from a jump table's contents.
+#
+# The tell is an undecodable `.short` line, which is what objdump emits when the bytes are not an
+# instruction. So a hit is only trusted while the decode is known to be in sync: since the last
+# symbol header, with no .short seen. Hits after a .short are reported as warnings to be checked
+# by hand rather than failing the build, because the alternative -- failing on them -- makes the
+# check useless on any program containing a switch.
+SYMBOL = re.compile(r"^[0-9a-f]+ <[^>]+>:")
+UNDECODABLE = re.compile(r"^\s+[0-9a-f]+:\s+\.short")
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -48,26 +62,43 @@ def main():
     clean = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf],
                            capture_output=True, text=True, check=True).stdout
 
-    bad = []
+    bad, suspect = [], []
+    desynced = False
     for line in clean.splitlines():
+        if SYMBOL.match(line):
+            desynced = False
+        elif UNDECODABLE.match(line):
+            desynced = True
+        hits = []
         if any(tok in line for tok in ONLY_68020):
-            bad.append("68020 instruction:   " + line.strip())
+            hits.append("68020 instruction:   " + line.strip())
         m = BRANCH.search(line)
         if m and int(m.group(2), 16) % 2:
-            bad.append("odd branch target:   " + line.strip())
+            hits.append("odd branch target:   " + line.strip())
         m = ODD_DISP.search(line)
         if m and int(m.group(2)) % 2:
-            bad.append("odd displacement:    " + line.strip())
+            hits.append("odd displacement:    " + line.strip())
+        (suspect if desynced else bad).extend(hits)
+
+    # The raw scan needs no sync logic: it matches whole-byte encodings at the start of a line,
+    # and 61ff/60ff appearing inside a jump table would be a table entry, not an instruction --
+    # so it gets the same treatment, reported rather than fatal when the decode is suspect.
     for line in raw.splitlines():
         if LONG_BRANCH.match(line):
             bad.append("bsr.l/bra.l (68020): " + line.strip())
 
+    if suspect:
+        print(f"{elf}: {len(suspect)} hit(s) AFTER undecodable bytes -- probably a jump table's "
+              f"contents misread as code. Check by hand; not failing the build.", file=sys.stderr)
+        for b in suspect[:10]:
+            print("  ? " + b, file=sys.stderr)
     if bad:
         print(f"{elf}: {len(bad)} instruction(s) the 68000 cannot execute:", file=sys.stderr)
         for b in bad[:40]:
             print("  " + b, file=sys.stderr)
         sys.exit(1)
-    print(f"{elf}: clean 68000 code")
+    print(f"{elf}: clean 68000 code"
+          + (f" ({len(suspect)} suspect hit(s) in misread data, see above)" if suspect else ""))
 
 
 if __name__ == "__main__":
