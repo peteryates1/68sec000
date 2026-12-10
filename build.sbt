@@ -22,6 +22,7 @@
 //   sbt "loadImage <file> [addr]" push any raw binary into SRAM and run it
 //   sbt installDemo               push hello.bin in and write it to the SD card as the boot image
 //   sbt configFlashM68kGlue       write the module's EPCS so the FPGA configures itself at power-on
+//   sbt reloadFromFlash          make the FPGA reconfigure from the EPCS, no power cycle needed
 //   sbt cDemo                     build firmware/m68k/chello.c with gcc -m68000, load it and run it
 //   sbt fatTest                   build the FatFs test with gcc, load it and run it
 //   sbt dosImage                  build the DOS
@@ -77,6 +78,24 @@ lazy val m68kPrefix = settingKey[String]("GNU binutils program prefix for m68k")
 ThisBuild / m68kPrefix := sys.props.getOrElse("m68kPrefix", "m68k-linux-gnu-")
 
 lazy val bootRom = taskKey[File]("assemble firmware/m68k/boot.S into boot.bin")
+reloadFromFlash := {
+  val log = streams.value.log
+  val bin = quartusBin.value
+  val tcl = (ThisBuild / baseDirectory).value / "tools" / "jtag-reload.tcl"
+  if (!tcl.exists()) sys.error(s"$tcl does not exist")
+
+  // Issuing PULSE_NCONFIG rather than downloading the .sof is the whole point: a download would
+  // prove nothing about what is in flash, whereas reconfiguring from flash proves exactly that.
+  log.info("issuing PULSE_NCONFIG -- the FPGA reconfigures from the EPCS")
+  val rc = Process(Seq(quartusTool(bin, "quartus_stp"), "-t", tcl.getAbsolutePath)) !
+    ProcessLogger(l => if (l.startsWith("hardware:") || l.startsWith("device:") ||
+                           l.contains("PULSE_NCONFIG") || l.contains("Error") ||
+                           l.contains("error")) log.info(l.trim),
+                  l => log.error(l))
+  if (rc != 0) sys.error(s"quartus_stp failed (exit $rc)")
+  log.info("reconfigured from flash -- give the CPU a moment to reach the monitor prompt")
+}
+
 lazy val demoImage = taskKey[File]("assemble firmware/m68k/hello.S into hello.bin")
 lazy val loadDemo = taskKey[Unit]("load hello.bin into SRAM over UART1 and run it")
 lazy val loadImage = inputKey[Unit]("load a raw binary into SRAM over UART1 and run it")
@@ -100,6 +119,7 @@ lazy val generateM68kProbe = taskKey[Unit]("generate Verilog for the bring-up bi
 lazy val fitM68kProbe      = taskKey[Unit]("full Quartus compile of the bring-up bitstream")
 lazy val programM68kProbe  = taskKey[Unit]("configure the FPGA with the probe over JTAG")
 lazy val configFlashM68kGlue = taskKey[Unit]("write the module's EPCS so the FPGA self-configures")
+lazy val reloadFromFlash     = taskKey[Unit]("reconfigure the FPGA from the EPCS over JTAG")
 
 def quartusTool(bin: File, tool: String): String = {
   val f = bin / tool
@@ -231,7 +251,8 @@ configFlashM68kGlue := {
                   l => log.error(l))
   if (rc != 0) sys.error(s"EPCS programming failed (exit $rc) -- if it could not recognise the " +
                         s"silicon ID, try -DepcsDevice=EPCS4 or EPCS64")
-  log.info("done -- POWER CYCLE the CoreEP4CE6 to boot from the EPCS (the FPGA holds the SFL now)")
+  log.info("done -- the FPGA holds the SFL now, so it is not running your design.")
+  log.info("        `sbt reloadFromFlash` makes it configure from the EPCS; a power cycle also works.")
 }
 
 // The boot ROM is a *generation-time* input: Cyclone IV initialises M9K from the programming

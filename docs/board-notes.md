@@ -963,3 +963,36 @@ instruction fetch.
 The datasheet PDF itself is deliberately **not** committed: the repository is public and it is a
 Motorola/Freescale copyright document. The facts drawn from it are quoted above with their source
 named, which is what the project actually needs.
+
+## Reconfiguring from flash without a power cycle
+
+`sbt reloadFromFlash`. Altera's JTAG instruction set includes PULSE_NCONFIG, which pulses nCONFIG
+internally and so restarts configuration from whatever MSEL selects -- on this module active
+serial, i.e. the EPCS16. Cyclone IV's instruction register is 10 bits and PULSE_NCONFIG is
+0000000001, so the whole operation is `device_ir_shift -ir_value 1` through the Quartus JTAG Tcl
+API. The device leaves the chain while it reconfigures, so the calls after the shift are each
+tolerated rather than checked.
+
+This is worth more than the convenience, because of a gap it closes. A JTAG `.sof` download proves
+nothing about what is in flash. Worse, writing the flash *leaves the Serial Flash Loader in the
+FPGA* -- after `configFlashM68kGlue` the device is not running your design at all, so testing it
+at that point tells you nothing either. Only a reconfiguration from flash demonstrates that the
+bitstream in flash is the one you intended, and until now that needed physical access to the
+power switch.
+
+Verified end to end: `configFlashM68kGlue` wrote and verified the EPCS, which left the SFL in the
+FPGA; `reloadFromFlash` then brought up the design from flash, with the whole standalone boot
+visible on the UART
+
+```
+pass
+vector table in ram; rom at E00000
+booting from sd... ok
+hello from SRAM, running at 101000
+sum 1..100 = 13BA
+boot image returned
+>
+```
+
+and the debugger answering a break afterwards. Since the design could only have reached the FPGA
+from the EPCS, that is proof the flashed bitstream is the current one.
