@@ -1158,12 +1158,51 @@ signatures, all from this session:
 205 $17FDFC $0007  WR
 ```
 
-with successive iterations writing `$0006, $0007, $0008, $0009`. The frame was SP=`$17FDBA`, 44
-bytes of saved registers plus 20 bytes of locals, so `base+64` is exactly the return address.
-GCC had compensated its SP-relative offsets by +4 for an argument pushed at `$102AF4`/`$102AF6`
-and not popped until `$102B16`, which should make `%sp@(64)` mean `base+60` -- the last long of
-the locals. The write landed at `base+64` instead, so the compiler's idea of SP and the actual SP
-disagreed by 4 across that register-indirect call.
+with successive iterations writing `$0006, $0007, $0008, $0009`.
+
+**The first reading of this was wrong and is corrected here.** It looked like the store was
+overrunning the frame, and that was written up as the compiler's idea of SP disagreeing with the
+actual SP. Re-deriving the frame base from the same trace says otherwise. Two words are pushed at
+`$102AF4`/`$102AF6` and not popped until `$102B16`, so at the store SP is `base-4`:
+
+```
+SP at the %sp@(60) store  = $17FDF6 - 60 = $17FDBA   =>  base = $17FDBE
+  saved registers  base+0..43 = $17FDBE..$17FDE9
+  locals          base+44..63 = $17FDEA..$17FDFD
+  RETURN ADDRESS      base+64 = $17FDFE
+%sp@(64) with SP=$17FDBA     ->  $17FDFA = base+60 = the LAST LOCAL, in bounds
+```
+
+So the store is **correct**. The anomaly is at the other end: the epilogue's
+`moveml %sp@+` was observed reading from `$17FDBA`, which is `base-4`. The epilogue ran with SP
+four bytes below the frame base -- so `moveml` restored the registers from the wrong place,
+`lea %sp@(20),%sp` landed four short, and `rts` popped a local (the counter, value 9) instead of
+the return address.
+
+That is a **stack imbalance on some path**: four bytes pushed and not cleaned up before the
+function returned. Which path is not established, because the full control-flow graph of this
+inlined region was never dumped.
+
+### Why this is probably not a compiler bug, and what the intermittency implies
+
+The decisive argument is that **it is intermittent on identical bytes**: 1 run in 9, 2 in 3,
+3 in 12, varying run to run on the same binary. Code generation is deterministic -- a miscompiled
+sequence fails every time that sequence executes -- so a defect on a commonly-taken path is ruled
+out by observation alone. GCC's m68k backend is thirty-five years old and a basic stack-accounting
+error on a common path would break everything rather than one run in nine.
+
+What the evidence IS consistent with is narrower and worth stating precisely:
+
+1. **A rarely-taken path that has a stack imbalance.** This would be intermittent *and* a real
+   code defect. It needs something to make the path rare, and this board has an obvious candidate:
+   the SD transport has measured marginality (it had to be de-rated from 12.5MHz to 3.125MHz), so
+   an occasional retry or error path inside the SD or FatFs layers would be taken rarely and
+   non-deterministically. This is the hypothesis most worth testing next.
+2. **A hardware or bus-integrity fault** affecting stack memory or the SPI engine.
+
+Both predict the same observable, so the next step is to distinguish them rather than to change
+the compiler -- and switching toolchains tests (1) only as a side effect while changing everything
+else at once.
 
 **A hypothesis that was tested and refuted.** If SP-relative addressing is the problem, a frame
 pointer should avoid it. `-fno-omit-frame-pointer` does remove every `%sp@(6x)` store, and it did
