@@ -1,7 +1,7 @@
 # 68sec000
 
 An MC68SEC000 single-board computer whose glue logic, memory controller and boot
-ROM live in an FPGA. Sibling to [w65c02-10m02sce144](../w65c02-10m02sce144) --
+ROM live in an FPGA. Sibling to [w65c02-10m02sce144](https://github.com/peteryates1/w65c02-10m02sce144) --
 same method and the same SpinalHDL -> Verilog -> Quartus -> board workflow, with
 a 68k in place of the 6502.
 
