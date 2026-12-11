@@ -364,7 +364,7 @@ cDemo := {
 // instructions -- so check68000.py sees plausible-looking 68020 opcodes that are really table
 // data. That has produced a false positive twice now, each time sending a hunt after a compiler
 // bug that did not exist. Comparison chains cost a little speed and make the static check sound.
-val m68kCFlags = Seq("-m68000", "-O0", "-fno-expensive-optimizations", "-funsigned-char",
+val m68kCFlags = Seq("-m68000", "-Os", "-fno-expensive-optimizations", "-funsigned-char",
                      "-fno-jump-tables",
                      "-ffreestanding", "-nostdlib", "-fno-builtin", "-fno-pic",
                      "-fomit-frame-pointer")

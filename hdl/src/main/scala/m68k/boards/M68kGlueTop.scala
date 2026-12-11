@@ -270,7 +270,25 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val sramActive = isSram && !vecWrite
     io.sramCeN := !sramActive
     io.sramOeN := !(sramActive && rwN)
-    io.sramWeN := !(sramActive && !rwN && (!udsN || !ldsN))
+    // The write strobe is qualified by the RAW data strobes, not only the synchronised ones, and
+    // that is the difference between this board corrupting memory and not.
+    //
+    // Every strobe here passes through a two-stage BufferCC, so the synchronised copies lag the
+    // CPU by 20-60ns. Built from those alone, /WE stayed asserted for that long AFTER the CPU had
+    // ended its write -- while the 68000 only guarantees the address and data for 15ns after
+    // /AS and the data strobes negate (parameter 13 in the MC68SEC000 AC table). In that window
+    // the bus moves on to the next cycle, which is usually an instruction fetch near the PC, and
+    // the SRAM was still writing: whatever was on the data bus landed at the fetch address.
+    //
+    // It was found as a byte of cmp_lfn's code changing from $06 to $8F during f_stat, with a
+    // write watchpoint covering every address that can physically reach that SRAM byte -- all
+    // four aliases -- staying silent. A corruption with no CPU write behind it can only come from
+    // the glue, and this was the only strobe that could outlive the cycle that justified it.
+    //
+    // Gating with the raw pins makes /WE end within a few ns of the CPU negating /UDS and /LDS.
+    // The start is unchanged: sramActive is true ~40ns after /AS, well before the 68000 asserts
+    // the data strobes for a write at S4, so /WE still opens on a clean edge.
+    io.sramWeN := !(sramActive && !rwN && (!udsN || !ldsN) && (!io.cpuUdsN || !io.cpuLdsN))
     io.sramUbN := !(sramActive && !udsN)
     io.sramLbN := !(sramActive && !ldsN)
 

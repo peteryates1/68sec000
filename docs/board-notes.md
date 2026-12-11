@@ -1345,43 +1345,74 @@ intermittent fault reads as "3 bad of 50" rather than as a suite that sometimes 
 | `sd` | driver contract: init, idempotent re-init, capacity sanity, 60 reads of one block and 16 scattered ones all CRC-valid and identical, a read past the end failing cleanly | 11 checks, 0 failed |
 | `fatfs` | our port: diskio glue, ffconf, and the 68000 code GCC makes of it | **crashes in f_stat** |
 
-### The suite found a bug on its first run: f_stat
+### The suite found a bug on its first run: f_stat -- and it was the glue
 
 ```
    .. f_mount
    .. f_stat
-BUS/ADDRESS ERROR v=03 sr=2700 pc=00102DC0 addr=0017FFAB on a read fc=5
+BUS/ADDRESS ERROR v=03 sr=2700 pc=00102DC0 addr=0017FFAB on a read fc=5 op=008F
 ```
 
-100% reproducible, and `f_mount` completes first. The faulting address is **odd and in the stack
-region**, and the stacked instruction register is `$4A6F`, TST.W with `(d16,A7)` addressing. The
-PC lands in `cmp_lfn`.
+100% reproducible at `-O0`, and an untested path: the shell only ever uses `f_opendir`,
+`f_readdir` and `f_open`, never `f_stat`.
 
-**Why it was never seen before:** the shell uses `f_opendir`/`f_readdir` and `f_open`, and never
-calls `f_stat` at all. It is an untested path, which is exactly the hole a layered suite is for.
+**It was code corruption.** Dumping SRAM after the crash *without reloading first*:
 
-The analysis is not finished, and one line of it has to be retracted -- see below. What is solid:
-the image in SRAM is byte-identical to the ELF (`M 102DB8` matches, after a checksum-verified
-load), so this is not corruption of the loaded code; and `tst.w %sp@(6)` against an even SP
-cannot produce an odd address, so either the faulting instruction is not the one at `$102DBE` or
-SP was not what the exception frame implies.
+```
+before running:   102DB8: 58 8F 3F 40 00 04 4A 6F 00 06 67 54 ...
+after the crash:  102DB8: 58 8F 3F 40 00 04 4A 6F 00 8F 67 54 ...
+```
 
-### The bus trace's data field is not trustworthy, and this is how that was found
+The byte at `$102DC1` went from `$06` to `$8F`, turning `tst.w %sp@(6)` into `tst.w %sp@($8F)`
+-- and with SP at `$17FF1C`, `$17FF1C + $8F = $17FFAB`, exactly the faulting address. The
+exception report had said `op=008F` all along.
 
-Chasing the above, the trace reported `$008F` as the word at `$102DC0`. The ELF and SRAM both
-hold `$0006` there. The address, FC and direction fields have matched every independent check
-made of them; the **data** field does not, on at least some cycles.
+**No CPU write cycle did it.** A write watchpoint on `$102DC0` stayed silent. So did one on the
+whole low alias, and so did one masked to `$07FFFE` -- every address whose low 19 bits select
+that byte, i.e. all four places the 512KB SRAM appears in the map. A control watchpoint on a
+known write (`D 110001 55`) fired on the same bitstream, so the instrument was working. A memory
+cell changing with no CPU write behind it can only be the glue.
 
-This matters beyond one wrong word: an earlier validation of the trace was two consecutive dumps
-coming back byte-identical, and that was treated as sufficient. It is not. Identical dumps prove
-the READOUT is stable -- which was a real bug, fixed by freezing the ring while attached -- and
-say nothing about whether the CAPTURE is correct. The capture point was already moved twice
-(tick 6 is too early for a write's data strobes, tick 20 is past the end of most cycles) and
-tick 12 is evidently still wrong for some cycles.
+**The cause: the SRAM write strobe outlived the CPU's cycle.** Every CPU strobe passes through a
+two-stage BufferCC, and `/WE` was built from the synchronised copies alone, so it stayed asserted
+20-60ns after the 68000 negated `/UDS` and `/LDS`. The 68000 only guarantees the address and data
+for 15ns after that (parameter 13). In the gap the bus moves on to the next cycle -- usually an
+instruction fetch near the PC -- and the SRAM was still writing. That is why the damage was in
+code right next to the code that was running, and why no watchpoint could see it: the watchpoint
+saw the legitimate write, at the legitimate address.
 
-Until that is fixed, **the trace's addresses, function codes and directions can be relied on; its
-data words cannot**, and conclusions that rest on a data word need an independent check -- the
-monitor's `M` command being the obvious one.
+**The fix** qualifies `/WE` with the raw `/UDS`/`/LDS` pins as well, so it ends within a few ns of
+the CPU ending its strobes. The start is unchanged. Same test image, one strobe changed: 100%
+crash became 13/13 with the 40x open/read/close soak clean.
+
+This had been in the design since bring-up. It should have been found by a timing audit of the
+glue against the 68000 AC table before any software was blamed, and the audit is now being done
+properly rather than one hazard at a time.
+
+### What is left at -Os
+
+With the fix, the same suite built at `-Os` passes 14 of 15 runs. The failure is always the same:
+
+```
+BUS/ADDRESS ERROR v=03 sr=2704 pc=0010244E addr=0010277B on a read fc=6 op=7000
+```
+
+an instruction fetch from an odd address. `tools/imgdiff.py`, which compares every read-only byte
+of an image against the file after a crash, found **no** corruption in a failing run -- so this
+one corrupts control flow without touching code. A fixed bad address that appears only some of
+the time is the shape of a timing fault rather than a logic one, which is why the next step is a
+CPU clock sweep rather than more reading of the generated code.
+
+### The bus trace's data field is trustworthy -- a retraction, retracted
+
+While chasing the f_stat crash the trace showed `$008F` at `$102DC0`, the ELF and a dump of SRAM
+both said `$0006`, and the trace's data field was written up as unreliable. That was wrong. The
+SRAM dump had been taken AFTER RELOADING the image, which restored the corrupted byte and
+destroyed the evidence. Dumped without the reload, SRAM said `$008F` -- the trace had been right.
+
+The lesson is worth more than the correction. A check that disturbs the thing it is checking is
+not a check; `tools/imgdiff.py` exists so that the after-the-crash comparison is always made
+without a reload, and its docstring says why.
 
 ## -O0 against -Os: the fault is optimisation-dependent
 
@@ -1398,10 +1429,10 @@ optimiser's output from layout sensitivity -- `-O0` changes register allocation,
 and layout all at once -- but it does implicate the optimiser's output, which earlier notes in
 this file were too quick to rule out.
 
-`-O0` is the default for now: it costs 64% in size (21508 bytes against 13084) and a good deal of
-speed, and that is the right trade on a platform whose open bug is a crash. The actual next step
-is to bisect, `-O1` and then individual flags, which is only feasible because a 50-run soak is
-now one command.
+`-O0` was briefly the default on the strength of this. It is not any more: the glue fix above
+removed the corruption that `-O0` had merely been avoiding, and `-Os` is back. With hindsight the
+optimisation dependence was a layout effect after all -- which code happened to follow a write --
+and not a compiler defect, which is what the intermittency argument had said from the start.
 
 **`-fno-jump-tables` was added at the same time, and it is a verification decision rather than a
 performance one.** A switch compiled to a jump table puts 16-bit offsets in `.text`, and objdump
