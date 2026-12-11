@@ -198,7 +198,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["ident", "state", "halt", "run", "step", "watch",
-                                    "trace", "catch", "detach", "clkstop", "clkstep"])
+                                    "trace", "catch", "detach", "clkstop", "clkstep",
+                                    "check", "anomaly"])
     ap.add_argument("arg", nargs="?",
                     help="step count, clock half-cycle count, or watch/catch address in hex")
     ap.add_argument("--port", default="/dev/ttyUSB0")
@@ -207,6 +208,11 @@ def main():
     ap.add_argument("--read", action="store_true", help="watch reads")
     ap.add_argument("--fc", help="only match this function code, e.g. 6 for supervisor program "
                                  "(instruction fetch) or 5 for supervisor data")
+    ap.add_argument("--arm", action="store_true", help="with `check`: freeze on the next miss")
+    ap.add_argument("--clear", action="store_true", help="with `check`: zero the counters")
+    ap.add_argument("--unsafe", action="store_true",
+                    help="with `anomaly`: turn the write qualifier OFF (A/B testing only)")
+    ap.add_argument("--safe", action="store_true", help="with `anomaly`: turn it back on")
     ap.add_argument("--off", action="store_true",
                     help="disarm the watchpoint (with `watch`), or just resume (with `run`)")
     ap.add_argument("--elf", action="append", default=[],
@@ -261,6 +267,48 @@ def main():
             n = int(args.arg or "1")
             ack(fd, bytes([ord("C"), (n >> 8) & 0xFF, n & 0xFF]), "clkstep")
             show_state(fd)
+        elif args.cmd == "check":
+            # The shadow-memory checker: every SRAM read compared with the last data written to
+            # that cell. `check` alone reports; --arm freezes on the next miss, --clear zeroes it.
+            if args.arm or args.clear or args.off:
+                v = (0 if args.off else 1) | (2 if args.arm else 0) | (4 if args.clear else 0)
+                ack(fd, bytes([ord("K"), v]), "check")
+            r = command(fd, b"k", 18)
+            if len(r) != 18:
+                sys.exit(f"check: short reply {r!r}")
+            bad   = int.from_bytes(r[0:4], "big")
+            reads = int.from_bytes(r[4:8], "big")
+            addr  = int.from_bytes(r[8:11], "big")
+            want, ga, gb = (int.from_bytes(r[i:i+2], "big") for i in (11, 13, 15))
+            fl = r[17]
+            print(f"  checker {'ON' if fl & 0x10 else 'off'}"
+                  f"{', freezes on a miss' if fl & 0x20 else ''}:"
+                  f" {reads} reads compared, {bad} mismatched")
+            if bad:
+                lanes = lambda hi, lo: "+".join(n for n, b in (("hi", hi), ("lo", lo)) if b) or "-"
+                print(f"  last miss at ${addr:06X}: wrote ${want:04X},"
+                      f" read ${ga:04X} at sample A, ${gb:04X} at sample B"
+                      f"  (bad lanes A:{lanes(fl & 8, fl & 4)} B:{lanes(fl & 2, fl & 1)})")
+        elif args.cmd == "anomaly":
+            # The bus anomaly detector, and the write-qualifier switch. --unsafe turns the
+            # qualifier OFF, for A/B testing on one placement; the default leaves it on.
+            if args.arm or args.clear or args.unsafe or args.safe:
+                v = (0 if args.unsafe else 1) | (2 if args.arm else 0) | (4 if args.clear else 0)
+                ack(fd, bytes([ord("J"), v]), "anomaly")
+            r = command(fd, b"j", 18)
+            if len(r) != 18:
+                sys.exit(f"anomaly: short reply {r!r}")
+            late, rw, ad = (int.from_bytes(r[i:i+4], "big") for i in (0, 4, 8))
+            hi = int.from_bytes(r[12:15], "big"); seen = int.from_bytes(r[15:18], "big") & 0x3FFFF
+            flags = hi >> 21; safe = (hi >> 20) & 1; frz = (hi >> 19) & 1
+            last = hi & 0x3FFFF
+            print(f"  write qualifier {'ON' if safe else 'OFF (unsafe, for A/B)'}"
+                  f"{', freezes on an anomaly' if frz else ''}")
+            print(f"  read cycles with R/W still low at the strobes: {late}")
+            print(f"  R/W changed mid-cycle: {rw}    address changed mid-cycle: {ad}")
+            if late or rw or ad:
+                kind = {4: "R/W low on a read", 2: "R/W changed", 1: "address changed"}.get(flags, "?")
+                print(f"  last: {kind} in the cycle at ${last << 1:06X} (address seen ${seen << 1:06X})")
         elif args.cmd == "detach":
             ack(fd, b"x", "detach"); print("  UART handed back to the CPU")
         elif args.cmd == "catch":

@@ -46,4 +46,9 @@ set_multicycle_path -hold  -from [get_registers *] -to [get_ports {cpuD[*]}] 3
 # strobes must not outlast the address they were decoded from, or a write lands in the wrong
 # word. Pin it well inside one cpuClk phase (80ns) rather than letting the fitter use the 80ns
 # four clk50 periods would permit.
-set_max_delay -from [get_ports {cpuA[*]}] -to [get_ports {sramCeN sramUbN sramLbN sramWeN}] 40.0
+# These pin-to-pin paths decode the address straight into SRAM strobes and the data-bus enable.
+# They used to be allowed 40-80ns, which let the placer route them anywhere; a build that routed
+# them long reproduced SRAM corruption at a fixed address almost every run. 20ns keeps them short
+# on every build. (The write pulse itself no longer depends on them -- see sramWeN in the RTL.)
+set_max_delay -from [get_ports {cpuA[*]}] -to [get_ports {sramCeN sramOeN sramUbN sramLbN sramWeN}] 20.0
+set_max_delay -from [get_ports {cpuA[*]}] -to [get_ports {cpuD[*]}] 20.0

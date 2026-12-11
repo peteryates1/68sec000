@@ -270,25 +270,81 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val sramActive = isSram && !vecWrite
     io.sramCeN := !sramActive
     io.sramOeN := !(sramActive && rwN)
-    // The write strobe is qualified by the RAW data strobes, not only the synchronised ones, and
-    // that is the difference between this board corrupting memory and not.
+    // Ticks of clk50 since the synchronised /AS asserted. Used by the write qualifier below, the
+    // bus trace and the coherency checker, so it lives ahead of all three.
+    val capCnt = Reg(UInt(5 bits)) init 0
+    when(cycleActive) {
+      when(capCnt =/= U(capCnt.maxValue)) { capCnt := capCnt + 1 }
+    } otherwise {
+      capCnt := 0
+    }
+
+    // The SRAM write pulse is a FIXED-LENGTH REGISTERED pulse that ends about 100ns before the
+    // 68000 can end its write cycle. It is the second fix to this strobe, and the reasoning is
+    // worth keeping because the first one was right in principle and still lost.
     //
-    // Every strobe here passes through a two-stage BufferCC, so the synchronised copies lag the
-    // CPU by 20-60ns. Built from those alone, /WE stayed asserted for that long AFTER the CPU had
-    // ended its write -- while the 68000 only guarantees the address and data for 15ns after
-    // /AS and the data strobes negate (parameter 13 in the MC68SEC000 AC table). In that window
-    // the bus moves on to the next cycle, which is usually an instruction fetch near the PC, and
-    // the SRAM was still writing: whatever was on the data bus landed at the fetch address.
+    // Fix one: /WE had been built from the BufferCC'd copies of the CPU strobes alone, so it
+    // stayed asserted 20-60ns after the CPU ended the cycle, while the 68000 only guarantees the
+    // address and data for 15ns after /AS and /DS negate (parameter 13). The SRAM wrote whatever
+    // was on the bus to wherever the address had moved. Gating /WE with the raw /UDS and /LDS pins
+    // as well made it end within the path delay of those pins -- 10.5 to 11.3ns in the slow-corner
+    // timing model of the build that still failed.
     //
-    // It was found as a byte of cmp_lfn's code changing from $06 to $8F during f_stat, with a
-    // write watchpoint covering every address that can physically reach that SRAM byte -- all
-    // four aliases -- staying silent. A corruption with no CPU write behind it can only come from
-    // the glue, and this was the only strobe that could outlive the cycle that justified it.
+    // That left a 2-4ns margin against the 15ns hold, set by whatever route the placer chose, and
+    // the SDC allowed those pin-to-pin paths up to 80ns. The proof it was not enough: the same
+    // t_mstat image failed once in 3000 iterations on one bitstream and at a fixed address almost
+    // every run on the next, when the only change was the FPGA -- and the corrupted byte, at
+    // $1020D6, was never the target of any CPU write cycle. The stray writes land at addresses
+    // the bus passes THROUGH while its lines are switching from one cycle's address to the next.
     //
-    // Gating with the raw pins makes /WE end within a few ns of the CPU negating /UDS and /LDS.
-    // The start is unchanged: sramActive is true ~40ns after /AS, well before the 68000 asserts
-    // the data strobes for a write at S4, so /WE still opens on a clean edge.
-    io.sramWeN := !(sramActive && !rwN && (!udsN || !ldsN) && (!io.cpuUdsN || !io.cpuLdsN))
+    // So stop racing the CPU at all. The FPGA generates the CPU clock and paces every cycle with
+    // /DTACK, so it knows the 68000 cannot negate /DS before S7. At 6.25MHz the synchronised
+    // write strobe is seen around 390ns into the cycle and /DS negates around 590ns: a pulse of
+    // WE_TICKS clk50 ticks, registered, ends near 490ns, giving 80ns of write time (SRAM tWP is
+    // tens of ns) and about 100ns of margin before the address can move. No route length matters.
+    //
+    // The raw-strobe gate is kept as a backstop and should never be the thing that ends the pulse.
+    // At 8.33MHz -- the fastest the CPU clock may be driven -- the pulse still ends before /DS.
+    val WE_TICKS   = 4
+
+    // WHICH cycles may write. Both fixes above only fixed where the pulse ENDS. This guards where
+    // it can START, and is the subject of the third fix.
+    //
+    // The 68000 asserts /UDS and /LDS together with /AS on a read, but a full clock LATER on a
+    // write. Before this, a write was any cycle where the synchronised R/W read low while the
+    // data strobes were asserted -- and on a read that follows a write, R/W rises at the cycle
+    // boundary while the read's strobes come early, so for a tick or two all three conditions
+    // can hold at once. /WE then fires DURING A READ and the SRAM latches whatever is on the
+    // bus into the cell being read. That matches what was observed: every corrupted cell was a
+    // read address, usually code being fetched, and six of seven corruptions only ever SET bits.
+    //
+    // So a write must also have the write's timing: the strobes must NOT already be asserted at
+    // tick 2, which is when a read's are. That is the bus protocol's own signature of a write
+    // cycle, and it cannot be fooled by R/W being slow, late or glitchy at the boundary. It does
+    // exclude the second half of a TAS read-modify-write, which nothing on this board uses.
+    //
+    // wrSafe makes it switchable, deliberately: every FPGA rebuild moves this fault, so the only
+    // clean experiment is to A/B the fix on ONE placement. It defaults on.
+    val wrSafe    = Reg(Bool()) init True
+    val dsEarly   = Reg(Bool()) init False
+    val dirKnown  = Reg(Bool()) init False
+    when(!cycleActive) { dirKnown := False }
+    when(cycleActive && capCnt === 2) {
+      dsEarly  := !udsN || !ldsN
+      dirKnown := True
+    }
+    val wantWrite  = sramActive && !rwN && (!udsN || !ldsN) &&
+                     (!wrSafe || (dirKnown && !dsEarly))
+    val weCount    = Reg(UInt(3 bits)) init 0
+    val wePulse    = Reg(Bool()) init False
+    when(!wantWrite) {
+      weCount := 0
+      wePulse := False
+    } otherwise {
+      when(weCount =/= 7) { weCount := weCount + 1 }
+      wePulse := weCount < WE_TICKS
+    }
+    io.sramWeN := !(wePulse && (!io.cpuUdsN || !io.cpuLdsN))
     io.sramUbN := !(sramActive && !udsN)
     io.sramLbN := !(sramActive && !ldsN)
 
@@ -557,12 +613,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     //
     // Tick 12 is the middle: comfortably after the strobes appear and comfortably before /AS
     // releases. `waitCount` cannot be used for this at all -- it is 3 bits and saturates at 7.
-    val capCnt = Reg(UInt(5 bits)) init 0
-    when(cycleActive) {
-      when(capCnt =/= U(capCnt.maxValue)) { capCnt := capCnt + 1 }
-    } otherwise {
-      capCnt := 0
-    }
+    // capCnt is declared with the SRAM strobes, which need it to classify cycles.
     // Capture stops while the host is attached, and that is a correctness requirement rather
     // than an optimisation. The readout indexes the ring from trWr, so if trWr keeps advancing
     // during a dump then every byte comes from a different window and the records interleave --
@@ -575,6 +626,133 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
       trWr  := trWr + 1
       trSeq := trSeq + 1
       when(trCount =/= U(trCount.maxValue)) { trCount := trCount + 1 }
+    }
+
+    // ---- shadow-memory coherency checker ----
+    //
+    // Every SRAM read is compared with the last data the CPU wrote to that cell. It exists for
+    // one fault: after the /WE fix, a MOVEM restore read two longs back with the LOW byte wrong
+    // -- $0017FF54 as $0017FFDD and a return address $001027A8 as $0010277B -- and the bus trace
+    // showed no write in between carrying either value. The high bytes were right both times,
+    // which an address glitch would almost never produce, so the question is narrow: does a
+    // read return data that differs from what was written? The FPGA sees every write, so it can
+    // answer that on every read, without waiting for a corrupted value to happen to be a return
+    // address and crash something.
+    //
+    // A 1024-entry table indexed by A10-A1, tagged with A18-A11 -- the PHYSICAL SRAM address, so
+    // a write through the $100000 alias and a read through the $000000 alias are the same cell.
+    // Each byte is tracked separately because byte writes are common and a byte never written
+    // must never be compared. Only the CPU writes this SRAM, so the table cannot be stale: a
+    // mismatch is either a write the glue performed that the CPU did not make, or a read that
+    // came back wrong, and both are exactly the class of fault being hunted.
+    //
+    // Two comparisons per read. Sample A is taken at tick 5 and judged at tick 6, which is
+    // BEFORE the CPU samples /DTACK (about tick 9), so a mismatch there can freeze the CPU
+    // inside the bad read with the cell still on the bus. Sample B is taken at tick 11, beside
+    // the trace's own sample. Good at A and bad at B means the data CHANGED during the read.
+    // Both samples come from a register, never straight from the pins, so a bus genuinely in
+    // flux cannot make a metastable sample manufacture a mismatch.
+    val chkEn     = Reg(Bool()) init True
+    val chkFreeze = Reg(Bool()) init False
+    val chkReads  = Reg(UInt(32 bits)) init 0     // reads actually compared
+    val chkBadN   = Reg(UInt(32 bits)) init 0     // reads that mismatched
+    val chkAddr   = Reg(UInt(24 bits)) init 0
+    val chkWant   = Reg(Bits(16 bits)) init 0
+    val chkGotA   = Reg(Bits(16 bits)) init 0
+    val chkGotB   = Reg(Bits(16 bits)) init 0
+    val chkFlags  = Reg(Bits(4 bits)) init 0      // hi@A, lo@A, hi@B, lo@B
+
+    val dReg    = RegNext(io.cpuD)
+    val shMem   = Mem(Bits(26 bits), 1024)        // vhi, vlo, tag[8], data[16]
+    val shIdx   = io.cpuA(10 downto 1)
+    val shTag   = io.cpuA(18 downto 11).asBits
+    val shEnt   = shMem.readSync(shIdx)
+    val eVhi    = shEnt(25)
+    val eVlo    = shEnt(24)
+    val eTag    = shEnt(23 downto 16)
+    val eDhi    = shEnt(15 downto 8)
+    val eDlo    = shEnt(7 downto 0)
+    val tagHit  = eTag === shTag
+    val sramCyc = isSram && !vecWrite && porDone && chkEn
+    val misHi   = tagHit && eVhi && !udsN && dReg(15 downto 8) =/= eDhi
+    val misLo   = tagHit && eVlo && !ldsN && dReg(7 downto 0)  =/= eDlo
+    val chkA    = sramCyc && rwN && capCnt === 6
+    val chkB    = sramCyc && rwN && capCnt === 12
+
+    val pGotA = Reg(Bits(16 bits)) init 0
+    val pMisA = Reg(Bits(2 bits)) init 0
+    when(chkA) {
+      pGotA := dReg
+      pMisA := misHi ## misLo
+      when((misHi || misLo) && chkFreeze) { freeze := True }   // before /DTACK is sampled
+    }
+    when(chkB) {
+      val misB = misHi ## misLo
+      when(tagHit && ((eVhi && !udsN) || (eVlo && !ldsN))) { chkReads := chkReads + 1 }
+      when(pMisA =/= 0 || misB =/= 0) {
+        chkBadN  := chkBadN + 1
+        chkAddr  := io.cpuA
+        chkWant  := eDhi ## eDlo
+        chkGotA  := pGotA
+        chkGotB  := dReg
+        chkFlags := pMisA ## misB
+        when(chkFreeze) { freeze := True }
+      }
+    }
+    // Writes: record the bytes actually written, merging with the other byte when the entry
+    // already describes the same cell. Taken at tick 12, by which point a write's data and
+    // strobes have both been valid for a long time.
+    when(sramCyc && !rwN && capCnt === 12) {
+      val nVhi = !udsN || (tagHit && eVhi)
+      val nVlo = !ldsN || (tagHit && eVlo)
+      val nDhi = (!udsN) ? dReg(15 downto 8) | eDhi
+      val nDlo = (!ldsN) ? dReg(7 downto 0)  | eDlo
+      shMem.write(shIdx, nVhi ## nVlo ## shTag ## nDhi ## nDlo)
+    }
+
+    // ---- bus anomaly detector ----
+    //
+    // Counts, on every cycle, the conditions that can make the glue write when the CPU did not
+    // mean it to. `rdLateRw` is the hazard the write qualifier above now blocks: a cycle whose
+    // data strobes arrived with /AS (read timing) while synchronised R/W still read low. The
+    // other two should never happen at all -- R/W or A18-A1 changing between tick 2 and tick 16,
+    // which is well inside the cycle on both sides. Address and R/W are sampled through a
+    // register, so a bus genuinely in flux cannot make metastability invent an event.
+    val aReg     = RegNext(io.cpuA(18 downto 1))
+    val cycA     = Reg(UInt(18 bits)) init 0
+    val cycRwN   = Reg(Bool()) init True
+    val anRdLate = Reg(UInt(32 bits)) init 0
+    val anRw     = Reg(UInt(32 bits)) init 0
+    val anAddr   = Reg(UInt(32 bits)) init 0
+    val anLastA  = Reg(UInt(18 bits)) init 0
+    val anSeenA  = Reg(UInt(18 bits)) init 0
+    val anFlags  = Reg(Bits(3 bits)) init 0       // rdLateRw, rw changed, address changed
+    val anFreeze = Reg(Bool()) init False
+    val anRwHit  = Reg(Bool()) init False         // once per cycle, not once per tick
+    val anAdHit  = Reg(Bool()) init False
+    when(!cycleActive) { anRwHit := False; anAdHit := False }
+    when(cycleActive && capCnt === 2 && porDone) {
+      cycA   := aReg
+      cycRwN := rwN
+      when((!udsN || !ldsN) && !rwN) {
+        anRdLate := anRdLate + 1
+        anLastA  := aReg; anSeenA := aReg; anFlags := B"100"
+        when(anFreeze) { freeze := True }
+      }
+    }
+    when(cycleActive && capCnt >= 3 && capCnt <= 16 && porDone) {
+      when(rwN =/= cycRwN && !anRwHit) {
+        anRwHit := True
+        anRw    := anRw + 1
+        anLastA := cycA; anSeenA := aReg; anFlags := B"010"
+        when(anFreeze) { freeze := True }
+      }
+      when(aReg =/= cycA && !anAdHit) {
+        anAdHit := True
+        anAddr  := anAddr + 1
+        anLastA := cycA; anSeenA := aReg; anFlags := B"001"
+        when(anFreeze) { freeze := True }
+      }
     }
 
     // Command parser. Commands are one byte, some followed by a fixed number of argument bytes;
@@ -590,6 +768,10 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val CMD_EXIT  = 0x78  // 'x'  hand the UART back to the CPU
     val CMD_CSTOP = 0x63  // 'c'  stop the CPU clock outright, parked low
     val CMD_CSTEP = 0x43  // 'C'  + 2 bytes: advance that many clock half-cycles, then stop
+    val CMD_CHKGET = 0x6B // 'k'  -> 18 bytes: the coherency checker's counters and last miss
+    val CMD_CHKSET = 0x4B // 'K'  + 1 byte: bit0 enable, bit1 freeze on a miss, bit2 clear
+    val CMD_ANGET  = 0x6A // 'j'  -> 18 bytes: the bus anomaly detector's counters and last event
+    val CMD_ANSET  = 0x4A // 'J'  + 1 byte: bit0 wrSafe (the write qualifier), bit1 freeze, bit2 clear
 
     val dbgCmd   = Reg(Bits(8 bits)) init 0
     val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 8)
@@ -614,6 +796,8 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     when(dbgRxByte === B(CMD_STEPN, 8 bits)) { argCount := 2 }
     when(dbgRxByte === B(CMD_WATCH, 8 bits)) { argCount := 8 }
     when(dbgRxByte === B(CMD_CSTEP, 8 bits)) { argCount := 2 }
+    when(dbgRxByte === B(CMD_CHKSET, 8 bits)) { argCount := 1 }
+    when(dbgRxByte === B(CMD_ANSET, 8 bits)) { argCount := 1 }
 
     when(dbgRxValid) {
       when(dbgNeed =/= 0) {
@@ -639,6 +823,18 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         is(B(CMD_RUN,   8 bits)) { freeze := False; stepLeft := 0
                                    clkStop := False; clkSteps := 0 }
         is(B(CMD_CSTOP, 8 bits)) { clkStop := True;  clkSteps := 0 }
+        is(B(CMD_CHKGET, 8 bits)) { dbgSend := 18 }
+        is(B(CMD_ANGET,  8 bits)) { dbgSend := 18 }
+        is(B(CMD_ANSET,  8 bits)) {
+          wrSafe   := dbgArgs(0)(0)
+          anFreeze := dbgArgs(0)(1)
+          when(dbgArgs(0)(2)) { anRdLate := 0; anRw := 0; anAddr := 0; anFlags := 0 }
+        }
+        is(B(CMD_CHKSET, 8 bits)) {
+          chkEn     := dbgArgs(0)(0)
+          chkFreeze := dbgArgs(0)(1)
+          when(dbgArgs(0)(2)) { chkReads := 0; chkBadN := 0; chkFlags := 0 }
+        }
         is(B(CMD_CSTEP, 8 bits)) { clkStop := True
                                    clkSteps := (dbgArgs(0) ## dbgArgs(1)).asUInt }
         is(B(CMD_STEP,  8 bits)) { freeze := True;  stepLeft := 1 }
@@ -698,6 +894,21 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         when(dbgSent === 7) { dbgByte := B(0, 3 bits) ## clkStop ## cpuClkReg ## waitCount.asBits }
         when(dbgSent === 8) { dbgByte := trCount(15 downto 8).asBits }
         when(dbgSent === 9) { dbgByte := trCount(7 downto 0).asBits }
+      }
+      is(B(CMD_ANGET, 8 bits)) {
+        // 4+4+4 counters, last cycle's address (3), the address seen (3) -- 18 bytes. The two
+        // switches and the event flags ride in the top bits of the address bytes.
+        val r = anRdLate.asBits ## anRw.asBits ## anAddr.asBits ##
+                (anFlags ## wrSafe ## anFreeze ## B(0, 1 bits) ## anLastA.asBits) ##
+                (B(0, 6 bits) ## anSeenA.asBits)
+        for (i <- 0 until 18)
+          when(dbgSent === i) { dbgByte := r(143 - 8 * i downto 136 - 8 * i) }
+      }
+      is(B(CMD_CHKGET, 8 bits)) {
+        val r = chkBadN.asBits ## chkReads.asBits ## chkAddr.asBits ## chkWant ## chkGotA ##
+                chkGotB ## B(0, 2 bits) ## chkFreeze ## chkEn ## chkFlags
+        for (i <- 0 until 18)
+          when(dbgSent === i) { dbgByte := r(143 - 8 * i downto 136 - 8 * i) }
       }
       is(B(CMD_TRACE, 8 bits)) {
         when(dbgSent === 0) { dbgByte := trCount(15 downto 8).asBits }

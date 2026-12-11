@@ -480,14 +480,17 @@ tests68k := {
   val dir  = base / "firmware" / "tests"
   val log  = streams.value.log
   val common = Seq("t", "../dos/con", "../dos/minilibc", "../dos/m68kdiv")
-  def suite(name: String, extra: Seq[String]): Unit =
+  def suite(name: String, extra: Seq[String], asm: Seq[String] = Seq()): Unit =
     buildM68kC(base, dir, m68kPrefix.value, Seq("-I../dos", "-I../dos/lib/fatfs"),
-               Seq("../dos/cstart.S"), Seq("t_" + name) ++ common ++ extra,
+               Seq("../dos/cstart.S") ++ asm, Seq("t_" + name) ++ common ++ extra,
                "../dos/dos.ld", "t_" + name, log)
 
+  suite("bus",   Seq(), Seq("bus.S"))
   suite("sram",  Seq())
   suite("sd",    Seq("../dos/sd_spi"))
   suite("fatfs", Seq("../dos/sd_spi", "../dos/diskio",
+                     "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
+  suite("mstat", Seq("../dos/sd_spi", "../dos/diskio",
                      "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
 }
 

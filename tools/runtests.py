@@ -18,7 +18,7 @@ import argparse, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardlib import open_board, to_monitor, load, send, read_available, dbg
 
-SUITES = ["sram", "sd", "fatfs"]
+SUITES = ["bus", "sram", "sd", "fatfs", "mstat"]
 RESULT = re.compile(r"RESULT (\S+) pass=(\d+) fail=(\d+)")
 
 

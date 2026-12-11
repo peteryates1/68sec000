@@ -6,7 +6,7 @@ dump must be taken WITHOUT reloading the image first. An earlier "SRAM matches t
 reloaded before dumping, restored the corrupted byte, and destroyed the very evidence it was
 looking for; that mistake briefly got the bus trace's data field wrongly declared unreliable.
 
-    tools/imgdiff.py firmware/tests/t_fatfs   (runs it, lets it crash, then diffs)
+    tools/imgdiff.py firmware/tests/t_fatfs [wait_seconds]   (runs it, lets it crash, then diffs)
 """
 import os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,16 +26,30 @@ def ro_limit(elf):
 
 
 def main():
-    stem = sys.argv[1]
+    # Some reproducers run for minutes before failing; a crash that arrives after the wait would
+    # be dumped mid-run and read as "no corruption".
+    norun = "--no-run" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--no-run"]
+    stem = args[0]
+    wait = float(args[1]) if len(args) > 1 else 60.0
     img = open(stem + ".bin", "rb").read()
     limit = ro_limit(stem + ".elf")
     fd = open_board()
     assert to_monitor(fd), "no monitor"
     assert load(fd, stem + ".bin", "101000", "L", b"> "), "load failed"
-    send(fd, "G 101000\r")
-    out = until(fd, b"\r\n> ", 60).decode("latin-1", "replace")
-    err = [x.strip() for x in out.split("\r\n") if "ERROR" in x or "EXCEPTION" in x]
-    print("run:", err[0] if err else "completed without an exception")
+    if norun:
+        # Load and diff without executing a single instruction of the image. The monitor's L
+        # checksum covers the bytes RECEIVED over the serial line, not what landed in SRAM, so a
+        # store that goes astray during loading passes it -- and then looks exactly like
+        # corruption at run time. This separates the two.
+        print("run: not run -- checking what the loader actually stored")
+        out = ""
+    else:
+        send(fd, "G 101000\r")
+        out = until(fd, b"\r\n> ", wait).decode("latin-1", "replace")
+    if not norun:
+        err = [x.strip() for x in out.split("\r\n") if "ERROR" in x or "EXCEPTION" in x]
+        print("run:", err[0] if err else "completed without an exception")
 
     diffs = []
     for a in range(BASE, limit, 16):

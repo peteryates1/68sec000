@@ -1442,3 +1442,79 @@ entries of `ff_wtoupper`'s switch. That false positive has now happened twice an
 a hunt after a compiler bug that did not exist. Comparison chains cost a little speed and make
 the static check sound. The checker also now treats the words after a `jmp %pc@(...)` as suspect
 rather than fatal, as a second line of defence.
+
+## The fault left after the /WE fix is electrical, not logical
+
+**Status: not fixed.** What follows is the evidence that moved the search off the FPGA logic and
+onto the board, and the instruments built to get it.
+
+### The FPGA logic provably does not request the bad writes
+
+Three successive changes were made to when the glue writes the SRAM, each one closing a real
+hazard, and the corruption survived all three:
+
+1. `/WE` gated by the raw `/UDS`/`/LDS` pins, so it ends with the CPU's strobes (the fix for the
+   f_stat crash, which it did cure on that build).
+2. `/WE` as a **fixed registered pulse** of four clk50 ticks that ends about 100ns before the
+   68000 can end a write cycle, so no route length can make it outlive the address. The SDC was
+   tightened at the same time: pin-to-pin SRAM paths were allowed 40-80ns, now 20ns.
+3. A write additionally requires **write-cycle strobe timing** -- data strobes not yet asserted at
+   tick 2, which is when a read's are -- so a slow or glitchy R/W at a read-after-write boundary
+   cannot turn a read into a write. Switchable at run time (`busdbg.py anomaly --unsafe`) so it
+   could be A/B tested on one placement.
+
+On the same bitstream, with the qualifier on and then off, the same cells were corrupted with the
+same values. A **bus anomaly detector** counted zero read cycles with R/W low at the strobes, zero
+mid-cycle R/W changes and zero mid-cycle address changes. And a write watchpoint masked to
+`$07FFFE` -- every address that can physically reach the victim cell, all four SRAM aliases --
+stayed silent while the cell changed, with a positive control (`D 110001 55`) firing on the same
+bitstream. No CPU write cycle reaches these cells, and the glue does not drive /WE at them.
+
+### What the corruption looks like
+
+On the current build `t_fatfs` fails deterministically (FR_NO_FILE) because code in
+`mount_volume` is damaged while it runs:
+
+```
+$1020E3   $10 -> $54      inside `jsr __mulsi3` (the address word)
+$1020F7   $00 -> $41      inside `andi.l #$FFFF,%d7`
+$1020FB   $83 -> $93      `add.l %d3,%d7` becomes `add.l (%a3),%d7`
+```
+
+`tools/imgdiff.py --no-run` proves the loader stores the image correctly, so this happens at run
+time. Freezing on the CPU's fetches bracketed it: `$1020E2` reads back good at its fetch and is bad
+afterwards; `$1020F6` likewise; `$1020FA` is already bad on its first read, immediately after a
+read of `$1020F8 = $FFFF`. The whole window from the `jsr` to that read is 46 bus cycles, every one
+of them in the trace, and the only writes in it are the legitimate stack pushes at
+`$17FF20-$17FF2A`.
+
+So the victims are cells being **read** at about the time they change, and across every corruption
+captured in this project six of seven only ever **set** bits (`$02->$8B`, `$10->$54`, `$00->$41`,
+`$83->$93`, `$06->$8F`, `$54->$DD`; the exception is `$A8->$7B`). That is what a brief write during
+a read would do if the bus were being pulled towards ones at that instant.
+
+### Suspects, in order
+
+- **A glitch on an SRAM control line at the SRAM**, most plausibly `/WE`. Pin 59 sits directly
+  between `sdCsN` (58) and `sdCd` (60) and two pins from `sdSclk`/`sdMosi`; every output is at the
+  default 8mA with fast slew and no drive strength assigned. Simultaneous switching on the bus
+  (the `$0000` -> `$FFFF` reads beside the victims) is a plausible trigger.
+- **What the bus floats to.** The bits-only-set pattern fits if the 64 bus LEDs pull the lines UP
+  when nothing drives them. Their topology decides this.
+- The SRAM itself: its access time, supply and decoupling.
+
+Every FPGA rebuild has moved this fault, which is itself evidence for an electrical cause: the
+logic is identical between builds but the pin-to-pin timing and switching skew are not.
+
+### Instruments added for this, all kept
+
+- **Shadow-memory coherency checker** (`busdbg.py check`): a 1024-entry M9K table of the last data
+  the CPU wrote to each cell, compared against every SRAM read twice -- before the CPU samples
+  /DTACK, so it can freeze the CPU inside a bad read, and again beside the trace sample. Zero false
+  positives in 8.2 million known-good reads. Blind to code loaded long ago, whose entries have been
+  evicted; `imgdiff` covers that.
+- **Bus anomaly detector** (`busdbg.py anomaly`).
+- `t_bus` (the MOVEM pattern that first failed, 216,000 longs, never fails) and `t_mstat` (mount,
+  stat, unmount in a loop -- the fast reproducer).
+- `tools/imgdiff.py [--no-run] [wait]`: compare every read-only byte after a run, without
+  reloading -- or after loading only, to check the loader.
