@@ -52,3 +52,6 @@ set_multicycle_path -hold  -from [get_registers *] -to [get_ports {cpuD[*]}] 3
 # on every build. (The write pulse itself no longer depends on them -- see sramWeN in the RTL.)
 set_max_delay -from [get_ports {cpuA[*]}] -to [get_ports {sramCeN sramOeN sramUbN sramLbN sramWeN}] 20.0
 set_max_delay -from [get_ports {cpuA[*]}] -to [get_ports {cpuD[*]}] 20.0
+# ceEndRaw releases /CE straight from the /AS pin, and the point of it is to beat the address
+# change that the 68000 may start 30ns after /AS negates. Hold that path well inside it.
+set_max_delay -from [get_ports cpuAsN] -to [get_ports sramCeN] 15.0

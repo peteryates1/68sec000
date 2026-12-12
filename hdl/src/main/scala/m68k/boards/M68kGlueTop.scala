@@ -268,16 +268,41 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // A protected write must not reach the chip, or the bus error would report a fault that had
     // already happened.
     val sramActive = isSram && !vecWrite
-    io.sramCeN := !sramActive
-    io.sramOeN := !(sramActive && rwN)
-    // Ticks of clk50 since the synchronised /AS asserted. Used by the write qualifier below, the
-    // bus trace and the coherency checker, so it lives ahead of all three.
+    // Ticks of clk50 since the synchronised /AS asserted. Used by the strobe variants just below,
+    // the write qualifier, the bus trace and the coherency checker, so it lives ahead of them all.
     val capCnt = Reg(UInt(5 bits)) init 0
     when(cycleActive) {
       when(capCnt =/= U(capCnt.maxValue)) { capCnt := capCnt + 1 }
     } otherwise {
       capCnt := 0
     }
+
+    // Three SRAM strobe variants, switchable at run time from the debugger ('J' bits 3-5) so they
+    // can be A/B tested on ONE bitstream: every rebuild moves the fault they are aimed at.
+    //
+    // laneStag is ON by default and is THE FIX for the SRAM corruption that survived the /WE
+    // fixes. Measured on one bitstream with tests/t_reads (MOVEM reads of $FFFF/$0000), changed
+    // words per million reads: original strobes 5,571 and 5,561 (controls at start and end),
+    // ceEndRaw 9,734, ceLate 406, laneStag 0 -- and 0 in 19.3 million reads over every read style
+    // and data pattern. t_fatfs, which failed deterministically, flipped fail/pass/fail/pass with
+    // the switch alone. The SRAM corrupts ITSELF when it turns on all 16 outputs at once: an 8ns
+    // part driving 16 heavily loaded lines (CPU, FPGA, an LED and 680R, a header stub) off four
+    // 0402s of decoupling for the whole carrier. Eight at a time does not. See
+    // docs/board-notes.md, "The SRAM corrupts itself when all 16 outputs switch at once".
+    //
+    // ceEndRaw: release /CE on the RAW /AS pin as well. /CE is otherwise built from the
+    //   synchronised /AS, so it outlives the CPU's /AS by 20-40ns -- while the 68000 only holds
+    //   the address for 30ns after /AS negates (parameter 13, 8MHz part). So /CE can still be low
+    //   while the address lines are already moving to the next cycle's address.
+    // ceLate:   assert /CE two ticks after /OE, /UB and /LB, so the four strobes do not all fall
+    //   on the same edge.
+    // laneStag: on reads, enable the upper byte lane after the lower, so the SRAM switches 8 of
+    //   its outputs at a time instead of 16. Writes are untouched: their strobes come later.
+    val ceEndRaw = Reg(Bool()) init False
+    val ceLate   = Reg(Bool()) init False
+    val laneStag = Reg(Bool()) init True
+    io.sramCeN := !(sramActive && (!ceLate || capCnt >= 2) && (!ceEndRaw || !io.cpuAsN))
+    io.sramOeN := !(sramActive && rwN)
 
     // The SRAM write pulse is a FIXED-LENGTH REGISTERED pulse that ends about 100ns before the
     // 68000 can end its write cycle. It is the second fix to this strobe, and the reasoning is
@@ -345,7 +370,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
       wePulse := weCount < WE_TICKS
     }
     io.sramWeN := !(wePulse && (!io.cpuUdsN || !io.cpuLdsN))
-    io.sramUbN := !(sramActive && !udsN)
+    io.sramUbN := !(sramActive && !udsN && (!laneStag || !rwN || capCnt >= 3))
     io.sramLbN := !(sramActive && !ldsN)
 
     // ---- boot ROM: 4096 x 16 in M9K ----
@@ -771,7 +796,8 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     val CMD_CHKGET = 0x6B // 'k'  -> 18 bytes: the coherency checker's counters and last miss
     val CMD_CHKSET = 0x4B // 'K'  + 1 byte: bit0 enable, bit1 freeze on a miss, bit2 clear
     val CMD_ANGET  = 0x6A // 'j'  -> 18 bytes: the bus anomaly detector's counters and last event
-    val CMD_ANSET  = 0x4A // 'J'  + 1 byte: bit0 wrSafe (the write qualifier), bit1 freeze, bit2 clear
+    val CMD_ANSET  = 0x4A // 'J'  + 1 byte: bit0 wrSafe (the write qualifier), bit1 freeze, bit2 clear,
+                          //      bits 3-5 the SRAM strobe variants ceEndRaw, ceLate, laneStag
 
     val dbgCmd   = Reg(Bits(8 bits)) init 0
     val dbgArgs  = Vec(Reg(Bits(8 bits)) init 0, 8)
@@ -828,6 +854,9 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         is(B(CMD_ANSET,  8 bits)) {
           wrSafe   := dbgArgs(0)(0)
           anFreeze := dbgArgs(0)(1)
+          ceEndRaw := dbgArgs(0)(3)
+          ceLate   := dbgArgs(0)(4)
+          laneStag := dbgArgs(0)(5)
           when(dbgArgs(0)(2)) { anRdLate := 0; anRw := 0; anAddr := 0; anFlags := 0 }
         }
         is(B(CMD_CHKSET, 8 bits)) {
@@ -900,7 +929,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
         // switches and the event flags ride in the top bits of the address bytes.
         val r = anRdLate.asBits ## anRw.asBits ## anAddr.asBits ##
                 (anFlags ## wrSafe ## anFreeze ## B(0, 1 bits) ## anLastA.asBits) ##
-                (B(0, 6 bits) ## anSeenA.asBits)
+                (B(0, 3 bits) ## laneStag ## ceLate ## ceEndRaw ## anSeenA.asBits)
         for (i <- 0 until 18)
           when(dbgSent === i) { dbgByte := r(143 - 8 * i downto 136 - 8 * i) }
       }

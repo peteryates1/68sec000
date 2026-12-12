@@ -1324,6 +1324,8 @@ sbt tests68k     build the suites
 sbt test68k      build them and run them on the board
 tools/runtests.py [suite ...]        run them directly
 tools/soaktest.py cat --runs 12      failure RATE of a DOS program
+tools/readstress.py --styles 01 --patterns 01 --runs 3
+                                     t_reads on a chosen subset: changed words per million reads
 ```
 
 One image per suite, deliberately: a failure in one layer cannot take the others down with it,
@@ -1344,6 +1346,12 @@ intermittent fault reads as "3 bad of 50" rather than as a suite that sometimes 
 | `sram` | access widths, big-endian byte order, read-modify-write, address-as-data and its inverse, a byte walk | 13 checks, 0 failed |
 | `sd` | driver contract: init, idempotent re-init, capacity sanity, 60 reads of one block and 16 scattered ones all CRC-valid and identical, a read past the end failing cleanly | 11 checks, 0 failed |
 | `fatfs` | our port: diskio glue, ffconf, and the 68000 code GCC makes of it | **crashes in f_stat** |
+
+*Later additions:* `bus` (the MOVEM push/pop that first failed), `mstat` (mount/stat/unmount x600)
+and `reads` -- fill 64KB, then only read it in five bus patterns and eight data patterns, and count
+what changed. `reads` is the one that found the SRAM corrupting itself; see the section on that
+below. With the fix every suite passes: 6 suites, 47 checks, 0 failed. The two soaks take minutes,
+so `runtests.py` allows them 600s and 900s against 180s for the rest.
 
 ### The suite found a bug on its first run: f_stat -- and it was the glue
 
@@ -1445,8 +1453,9 @@ rather than fatal, as a second line of defence.
 
 ## The fault left after the /WE fix is electrical, not logical
 
-**Status: not fixed.** What follows is the evidence that moved the search off the FPGA logic and
-onto the board, and the instruments built to get it.
+**Status: fixed -- see the next section.** It was electrical, and at the SRAM: the chip damages
+itself when it turns on all sixteen outputs at once. What follows is the evidence that moved the
+search off the FPGA logic and onto the board, kept as written at the time.
 
 ### The FPGA logic provably does not request the bad writes
 
@@ -1500,7 +1509,9 @@ a read would do if the bus were being pulled towards ones at that instant.
   default 8mA with fast slew and no drive strength assigned. Simultaneous switching on the bus
   (the `$0000` -> `$FFFF` reads beside the victims) is a plausible trigger.
 - **What the bus floats to.** The bits-only-set pattern fits if the 64 bus LEDs pull the lines UP
-  when nothing drives them. Their topology decides this.
+  when nothing drives them. Their topology decides this. *(Later, from the netlist: data and
+  address LEDs go to 0V, so they pull down; the active-low ones, `/WE` included, hang from 3V3.
+  Not the cause.)*
 - The SRAM itself: its access time, supply and decoupling.
 
 Every FPGA rebuild has moved this fault, which is itself evidence for an electrical cause: the
@@ -1518,3 +1529,101 @@ logic is identical between builds but the pin-to-pin timing and switching skew a
   stat, unmount in a loop -- the fast reproducer).
 - `tools/imgdiff.py [--no-run] [wait]`: compare every read-only byte after a run, without
   reloading -- or after loading only, to check the loader.
+
+## The SRAM corrupts itself when all 16 outputs switch at once
+
+**Status: fixed in the glue, by staggering the byte lanes.** This is the fault the previous
+section left open -- and the one under the DOS_READ, dir_next and mount_volume symptoms before it.
+
+### A read-only reproducer
+
+`firmware/tests/t_reads.c` fills 64KB and then only **reads** it, in several bus patterns, and
+counts the words that changed. Nothing between a fill and a check writes to the buffer, and a
+check straight after each fill separates damage done by the fill's writes from damage done by the
+reads. It reports a rate, which is the thing the FatFs failure could never give: that one is a
+single deterministic event whose position moves with every rebuild.
+
+With MOVEM reads of alternating `$FFFF`/`$0000` -- sixteen data lines swinging together on every
+cycle -- it failed on its very first pass, on a build where `t_sram` and `t_bus` both pass:
+
+```
+MOVEM reads: 940 words changed in 262080 word reads
+changed by the fills (writes), not the reads: 0
+bits: 0 set, 2226 cleared
+FAIL this suite's own code unchanged
+```
+
+Every change was a `$FFFF` cell losing bits. The same addresses recurred run after run, and the
+suite's own code was damaged too -- which is why its reports of the *expected* value came out as
+nonsense while the addresses and the values read stayed true.
+
+### Not a write to the damaged cell
+
+Freezing the CPU on the fetch of a damaged instruction (`busdbg.py watch ... --read --fc 6`)
+showed that `$1019FE` read back intact as data at startup, and was bad at its fetch -- with **no
+access to it at all in between**. What ran in between was a loop fetching its neighbours,
+`$1019CE-$1019D6`, thousands of times. Five bytes in `$1019C7-$1019FF` were damaged that way. A
+spurious write cycle would land on the address being driven; this lands near it.
+
+### One bitstream, four strobe timings
+
+Every rebuild had moved this fault, so the glue gained three SRAM strobe variants switchable at
+run time (`busdbg.py anomaly --strobes raw,late,stagger|none`) and they were measured on one
+placement. Changed words per million reads, MOVEM reads of `$FFFF`/`$0000`, 786,240 reads each:
+
+| strobes | per run (3 runs) | per million |
+|---|---|---|
+| original | 1487, 1444, 1449 | 5,571 |
+| `/CE` released by the raw `/AS` pin | 2526, 2583, 2544 | 9,734 |
+| `/CE` asserted two ticks after `/OE`, `/UB`, `/LB` | 110, 96, 113 | 406 |
+| **upper byte lane enabled after the lower** | **0, 0, 0** | **0** |
+| all three | 0, 0, 0 | 0 |
+| original again (control) | 1504, 1470, 1398 | 5,561 |
+
+Then with staggered lanes across every read style -- MOVEM, MOVE.W, an FPGA read before each SRAM
+read, SRAM reads under a running SPI clock, and code that is only ever fetched -- and all eight
+data patterns: **0 changed in 19,333,376 reads**. And the workload that started all this:
+
+```
+original strobes:  fatfs pass=3  fail=4   (FR_NO_FILE, as on every recent build)
+staggered lanes:   fatfs pass=13 fail=0
+original strobes:  fatfs pass=3  fail=4
+staggered lanes:   fatfs pass=13 fail=0
+```
+
+Every suite, with staggered lanes, on that bitstream:
+
+```
+bus 3/3   reads 6/6   sram 13/13   sd 11/11   fatfs 13/13   mstat 1/1 (600 mount/stat/unmount)
+6 suite(s), 47 checks passed, 0 failed
+```
+
+And on the bitstream that ships, which has the stagger as its power-on default and therefore a
+different placement, the same A/B again: with the original strobes the stress damaged the suite's
+own code fast enough to crash one run and hang the other; with the default, 0 changed in 524,160
+reads. The fault is present on the final placement, and the stagger is what suppresses it.
+
+The cause is the SRAM's own output switching. When it turns on all sixteen outputs at once it
+damages cells near the one it is reading; eight at a time it does not. Turning on its outputs is
+exactly what the lane stagger spreads out, and the other two variants move the rate in the same
+terms: asserting `/CE` last changes the instant the outputs come on and cuts it 14x, while
+releasing `/CE` early (an otherwise sound change, so that `/CE` cannot outlive the address)
+makes it worse. Whether the damage is done by supply bounce inside the chip or by coupling into
+its own `/WE` at the package is not separated by these measurements; the remedy is the same.
+
+The load it is switching is heavy for an 8ns part (IS61WV25616EDBLL**-8**): every data line goes
+to the CPU, the FPGA, a header pin and an LED with its 680R, and the whole carrier's 3V3 is
+decoupled by four 0402 capacitors (C5-C8) fed through the module header. The LED topology, from
+the netlist: active-high lines go signal -> 680R -> LED -> 0V, active-low ones (including `/WE`)
+3V3 -> 680R -> LED -> signal, so a high data line sources about 2mA into its LED.
+
+### The fix, and what it costs
+
+`laneStag` is on at power-up: on reads, `/UB` is asserted three clk50 ticks (60ns) after `/LB`.
+Writes are untouched -- their strobes come a clock later anyway. At 6.25MHz the CPU samples read
+data about 300ns after `/AS`, so the delay is free. The two other variants stay in the glue,
+switchable, for the next time a strobe needs an A/B; `raw` stays off because it measured worse.
+
+Hardware that would add margin, none of it required now: a 100nF (and a bulk 10uF) right at the
+SRAM's VDD pins 11 and 33; and leaving the data-bus LED resistors unpopulated, which removes their
+load from every high bit.

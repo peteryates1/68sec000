@@ -486,6 +486,7 @@ tests68k := {
                "../dos/dos.ld", "t_" + name, log)
 
   suite("bus",   Seq(), Seq("bus.S"))
+  suite("reads", Seq(), Seq("reads.S"))
   suite("sram",  Seq())
   suite("sd",    Seq("../dos/sd_spi"))
   suite("fatfs", Seq("../dos/sd_spi", "../dos/diskio",

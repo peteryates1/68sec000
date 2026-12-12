@@ -49,6 +49,15 @@ then localised electrically by driving the SRAM with the CPU tri-stated, where
 all sixteen bits passed. That pointed at `U1.53` rather than the module or the
 SRAM, and reflowing it fixed it. See `docs/board-notes.md`.
 
+And one fix in the glue for a board property: **the SRAM corrupts its own contents when it turns
+on all sixteen outputs at once.** It is an 8ns part driving a heavily loaded bus off light
+decoupling, and the damage it did -- to cells *near* the one being read, never written by any
+cycle -- was behind the intermittent FatFs, `DOS_READ` and stack failures that moved with every
+rebuild. A read-only stress test found it at about 5,600 changed words per million reads;
+enabling the upper byte lane 60ns after the lower takes that to zero in 19.3 million reads, on
+the same bitstream. See "The SRAM corrupts itself when all 16 outputs switch at once" in
+`docs/board-notes.md`.
+
 Monitor commands:
 
 | command | does |
@@ -460,8 +469,9 @@ Test file
 returned
 ```
 
-7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are **disabled
-because of an open bug**, characterised in `docs/board-notes.md`.
+7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are now enabled:
+they had been disabled over what turned out to be a missing `ffunicode.c`, not a bug in the
+board (see `docs/board-notes.md`).
 
 ## A hardware debugger in the FPGA
 
@@ -651,8 +661,10 @@ fix**. Handing FatFs a destination pointer in the *program's* address space prod
 count -- `f_read` copied all ten bytes of a ten-byte file and reported five. Reads are now staged
 through a buffer the DOS owns and copied out, which is where the filesystem layer should have
 been confined anyway: it never sees a user pointer, so a future version can validate one instead
-of letting FatFs write through it. The trigger was never pinned down and it moved with code
-layout; the elimination is recorded in `docs/board-notes.md` so none of it needs repeating.
+of letting FatFs write through it. The trigger moved with code layout and was never pinned down
+at the time; it was almost certainly the SRAM self-corruption described under Status, which
+damaged whatever code happened to sit near heavily read addresses. The staging stays on its own
+merits.
 
 ## Tasks
 

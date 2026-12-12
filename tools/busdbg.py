@@ -213,6 +213,9 @@ def main():
     ap.add_argument("--unsafe", action="store_true",
                     help="with `anomaly`: turn the write qualifier OFF (A/B testing only)")
     ap.add_argument("--safe", action="store_true", help="with `anomaly`: turn it back on")
+    ap.add_argument("--strobes", help="with `anomaly`: SRAM strobe variants to switch on, comma "
+                                      "separated from raw,late,stagger -- or none. Default: "
+                                      "stagger, the power-on setting and the fix")
     ap.add_argument("--off", action="store_true",
                     help="disarm the watchpoint (with `watch`), or just resume (with `run`)")
     ap.add_argument("--elf", action="append", default=[],
@@ -292,8 +295,17 @@ def main():
         elif args.cmd == "anomaly":
             # The bus anomaly detector, and the write-qualifier switch. --unsafe turns the
             # qualifier OFF, for A/B testing on one placement; the default leaves it on.
-            if args.arm or args.clear or args.unsafe or args.safe:
+            if args.arm or args.clear or args.unsafe or args.safe or args.strobes:
                 v = (0 if args.unsafe else 1) | (2 if args.arm else 0) | (4 if args.clear else 0)
+                # 'J' writes every switch at once, so the strobe variants are always sent. Unnamed,
+                # they go back to the power-on default -- staggered lanes, the fix -- so that an
+                # unrelated `anomaly --clear` can never quietly turn the fix off.
+                names = {"raw": 8, "late": 16, "stagger": 32}
+                for n in (args.strobes or "stagger").split(","):
+                    if n in names:
+                        v |= names[n]
+                    elif n != "none":
+                        sys.exit(f"unknown strobe variant {n!r}: use raw, late, stagger or none")
                 ack(fd, bytes([ord("J"), v]), "anomaly")
             r = command(fd, b"j", 18)
             if len(r) != 18:
@@ -304,6 +316,10 @@ def main():
             last = hi & 0x3FFFF
             print(f"  write qualifier {'ON' if safe else 'OFF (unsafe, for A/B)'}"
                   f"{', freezes on an anomaly' if frz else ''}")
+            sv = int.from_bytes(r[15:18], "big") >> 18
+            on = [n for b, n in ((1, "raw /CE end"), (2, "late /CE"), (4, "staggered lanes"))
+                  if sv & b]
+            print(f"  SRAM strobe variants: {', '.join(on) if on else 'none (the original strobes)'}")
             print(f"  read cycles with R/W still low at the strobes: {late}")
             print(f"  R/W changed mid-cycle: {rw}    address changed mid-cycle: {ad}")
             if late or rw or ad:

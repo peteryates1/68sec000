@@ -18,7 +18,12 @@ import argparse, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardlib import open_board, to_monitor, load, send, read_available, dbg
 
-SUITES = ["bus", "sram", "sd", "fatfs", "mstat"]
+SUITES = ["bus", "reads", "sram", "sd", "fatfs", "mstat"]
+# Seconds a suite may run before it counts as hung. Most finish in well under a minute; the two
+# soaks are long on purpose -- t_reads makes some twenty million SRAM reads and t_mstat mounts the
+# card 600 times -- and a limit that cuts them off reports a hang that is not there.
+TIMEOUTS = {"reads": 600.0, "mstat": 900.0}
+DEFAULT_TIMEOUT = 180.0
 RESULT = re.compile(r"RESULT (\S+) pass=(\d+) fail=(\d+)")
 
 
@@ -52,7 +57,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("suites", nargs="*", default=None, help=f"default: {' '.join(SUITES)}")
-    ap.add_argument("--timeout", type=float, default=180.0)
+    ap.add_argument("--timeout", type=float, default=None,
+                    help=f"seconds per suite (default {DEFAULT_TIMEOUT:.0f}, longer for the soaks)")
     ap.add_argument("--verbose", action="store_true", help="print each suite's own output")
     args = ap.parse_args()
     chosen = args.suites or SUITES
@@ -64,7 +70,8 @@ def main():
     rows, failed = [], 0
     try:
         for name in chosen:
-            res, text, note = run_suite(fd, name, args.timeout)
+            res, text, note = run_suite(fd, name,
+                                        args.timeout or TIMEOUTS.get(name, DEFAULT_TIMEOUT))
             if args.verbose and text:
                 print(text.strip())
             if res is None:

@@ -18,6 +18,8 @@ SECTIONS
     *(.text)
     *(.text.*)
   }
+  /* For code that checksums its own text: a suite that hunts stray writes checks itself too. */
+  __text_end = .;
 
   .rodata : {
     *(.rodata)
