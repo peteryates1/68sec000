@@ -656,15 +656,16 @@ done
 
 Ten consecutive runs, with `type` interleaved, all correct.
 
-`DOS_READ` needed a fix, and it is honest to call it **containment rather than a root-cause
-fix**. Handing FatFs a destination pointer in the *program's* address space produced a short
-count -- `f_read` copied all ten bytes of a ten-byte file and reported five. Reads are now staged
-through a buffer the DOS owns and copied out, which is where the filesystem layer should have
-been confined anyway: it never sees a user pointer, so a future version can validate one instead
-of letting FatFs write through it. The trigger moved with code layout and was never pinned down
-at the time; it was almost certainly the SRAM self-corruption described under Status, which
-damaged whatever code happened to sit near heavily read addresses. The staging stays on its own
-merits.
+`DOS_READ` stages reads through a 512-byte buffer the DOS owns and copies them out, chunked so a
+larger request still works. The filesystem layer never sees a user pointer, so a future version
+can validate one instead of letting FatFs write through it.
+
+The staging was first written as a fix for a short count, and it was never that. The short count,
+and the crashes with a corrupted PC that followed it, were the SRAM self-corruption described
+under Status. The `dos` test suite (`tools/runtests.py dos`) exercises the whole system-call
+interface from inside a program. On one bitstream, with only the strobe switch changing, it
+fails every run with the SRAM's original strobes and passes every run with the fix. See
+"DOS_READ, closed" in `docs/board-notes.md`.
 
 ## Tasks
 

@@ -16,15 +16,20 @@ Exits non-zero if any suite fails or does not finish, so this is usable as a gat
 import argparse, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from boardlib import open_board, to_monitor, load, send, read_available, dbg
+from boardlib import open_board, to_monitor, load, send, until, read_available, dbg
 
-SUITES = ["bus", "reads", "sram", "sd", "fatfs", "mstat"]
+SUITES = ["bus", "reads", "sram", "sd", "fatfs", "dos", "mstat"]
+# Suites that are DOS programs rather than bare images, with the arguments `go` gives them. The
+# DOS is loaded and started first, then the suite goes to $120000 through the shell's `l`.
+DOS_SUITES = {"dos": "test.txt"}
 # Seconds a suite may run before it counts as hung. Most finish in well under a minute; the two
 # soaks are long on purpose -- t_reads makes some twenty million SRAM reads and t_mstat mounts the
 # card 600 times -- and a limit that cuts them off reports a hang that is not there.
 TIMEOUTS = {"reads": 600.0, "mstat": 900.0}
 DEFAULT_TIMEOUT = 180.0
 RESULT = re.compile(r"RESULT (\S+) pass=(\d+) fail=(\d+)")
+# What the ROM prints when an exception lands in it, before its own prompt.
+CRASH = re.compile(r"(?:EXCEPTION|BUS/ADDRESS ERROR) v=")
 
 
 def run_suite(fd, name, timeout):
@@ -36,20 +41,41 @@ def run_suite(fd, name, timeout):
         return None, "", f"{path} does not exist -- run `sbt tests68k`"
     if not to_monitor(fd):
         return None, "", "could not reach the monitor prompt"
-    if not load(fd, path, "101000", "L", b"> "):
-        return None, "", "image did not load with a verified checksum"
-    send(fd, "G 101000\r")
+    if name in DOS_SUITES:
+        dos = "firmware/dos/dos.bin"
+        if not os.path.exists(dos):
+            return None, "", f"{dos} does not exist -- run `sbt dosImage`"
+        if not load(fd, dos, "101000", "L", b"> "):
+            return None, "", "the DOS did not load with a verified checksum"
+        send(fd, "G 101000\r")
+        if b"A> " not in until(fd, b"A> ", 15):
+            return None, "", "the DOS did not reach its prompt"
+        if not load(fd, path, "120000", "l", b"A> "):
+            return None, "", "the suite did not load into the DOS with a verified checksum"
+        send(fd, f"go {DOS_SUITES[name]}\r")
+    else:
+        if not load(fd, path, "101000", "L", b"> "):
+            return None, "", "image did not load with a verified checksum"
+        send(fd, "G 101000\r")
     buf = bytearray()
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         buf += read_available(fd)
-        if RESULT.search(buf.decode("latin-1", "replace")):
+        text = buf.decode("latin-1", "replace")
+        if RESULT.search(text):
+            break
+        # A crash lands in the ROM monitor, which reports the exception and then prompts. Waiting
+        # out the timeout after that only costs minutes per failed run.
+        tail = text.rstrip("\x00")
+        if CRASH.search(text) and tail.endswith("> ") and not tail.endswith("A> "):
             break
         time.sleep(0.02)
     text = buf.decode("latin-1", "replace")
     m = RESULT.search(text)
     if not m:
-        return None, text, "no RESULT line (timed out, crashed, or hung)"
+        if CRASH.search(text):
+            return None, text, "no RESULT line: it crashed into the monitor"
+        return None, text, "no RESULT line (timed out, or hung)"
     return (m.group(1), int(m.group(2)), int(m.group(3))), text, ""
 
 

@@ -650,6 +650,10 @@ conventional zero-based memory map a linker-script change rather than a flag day
 
 ## DOS_READ: what is ruled out
 
+> **Closed.** The cause was the SRAM corrupting itself -- see "DOS_READ, closed: it was the SRAM"
+> at the end of this file. This section stays as the record of the elimination; the staging it
+> describes is kept for the design reason only.
+
 Worth recording in detail, because the next person to look at it should not repeat the
 elimination. The symptom is that `DOS_READ` -- the only system call that reaches FatFs -- returns
 a short count, or the right answer, or crashes with a wild PC, **depending on the layout of the
@@ -999,6 +1003,9 @@ from the EPCS, that is proof the flashed bitstream is the current one.
 
 ## Hunting DOS_READ with the debugger: what it disproved
 
+> **Closed.** Everything below was right about what the fault was not. What it was -- the SRAM
+> damaging its own contents -- is in "DOS_READ, closed: it was the SRAM" at the end of this file.
+
 The short answer is that the containment committed in 431e7cb was built on a diagnosis that does
 not hold, the underlying fault is intermittent, and it has not reproduced since. No fix is
 claimed. What follows is the evidence, because the next attempt should not start from the wrong
@@ -1130,10 +1137,14 @@ for, in the other direction, and `-fno-expensive-optimizations` does not prevent
 support would need that addressed first; the checker is what makes it a build failure instead of
 an address error somewhere in the SD code.
 
-## The intermittent stack corruption: still open, now precisely characterised
+## The intermittent stack corruption: characterised here, explained later
 
-This is **not fixed**. It is the same fault family as the original DOS_READ bug and it is
-documented here in detail because the evidence is expensive to re-gather.
+> **Since explained:** the SRAM corrupting itself, fixed in the glue -- see "The SRAM corrupts
+> itself when all 16 outputs switch at once" and "DOS_READ, closed" below. What follows was
+> written while it was open, and its measurements stand.
+
+When this was written it was **not fixed**. It is the same fault family as the original DOS_READ
+bug and it is documented here in detail because the evidence is expensive to re-gather.
 
 **What it does.** A stack frame's saved registers, saved frame pointer or return address are
 replaced by small integers or by values that are not addresses, and the CPU then executes
@@ -1350,8 +1361,11 @@ intermittent fault reads as "3 bad of 50" rather than as a suite that sometimes 
 *Later additions:* `bus` (the MOVEM push/pop that first failed), `mstat` (mount/stat/unmount x600)
 and `reads` -- fill 64KB, then only read it in five bus patterns and eight data patterns, and count
 what changed. `reads` is the one that found the SRAM corrupting itself; see the section on that
-below. With the fix every suite passes: 6 suites, 47 checks, 0 failed. The two soaks take minutes,
-so `runtests.py` allows them 600s and 900s against 180s for the rest.
+below. Then `dos`, the system-call layer tested from inside a DOS program -- see "DOS_READ,
+closed" at the end. With the fix every suite passes: 7 suites, 97 checks, 0 failed. The two
+soaks take minutes, so `runtests.py` allows them 600s and 900s against 180s for the rest. A suite
+that crashes into the monitor is reported as soon as the ROM prints the exception, not after its
+timeout.
 
 ### The suite found a bug on its first run: f_stat -- and it was the glue
 
@@ -1627,3 +1641,83 @@ switchable, for the next time a strobe needs an A/B; `raw` stays off because it 
 Hardware that would add margin, none of it required now: a 100nF (and a bulk 10uF) right at the
 SRAM's VDD pins 11 and 33; and leaving the data-bus LED resistors unpopulated, which removes their
 load from every high bit.
+
+## DOS_READ, closed: it was the SRAM
+
+`DOS_READ` has three write-ups above: what was ruled out, what the debugger disproved, and the
+stack corruption that looked like its sibling. None of them could name a cause, because the cause
+was not in the software. With the SRAM fault found it could finally be tested directly: one
+binary and one bitstream, with only the runtime strobe switch changing.
+
+### A suite for the system-call layer
+
+`firmware/tests/t_dos.c` is the layer the tests were missing. It is a DOS program rather than a
+bare image: `runtests.py` starts the DOS, loads the suite at `$120000` with the shell's `l` and
+runs it with `go test.txt`. Every check therefore goes through the trap entry, the register frame
+and the dispatcher exactly as a program's would, and the suite reports through `DOS_PUTS`
+(`dcon.c`). It holds the DOS to the contract in `dosabi.h`:
+
+- the arguments, rejected function numbers, and the rule that only the low word of `%d0` counts;
+- that every register but `%d0` survives a call. `dosregs.S` loads d3-d7 and a1-a6 with patterns
+  around one `TRAP #1` and stores what comes back -- the crashes this hunt kept hitting were saved
+  registers and return addresses replaced in a stack frame;
+- open and size, and reads of several kinds: larger than the file, larger than the 512-byte
+  staging buffer, one byte at a time, to odd addresses, and of zero and negative length -- each
+  with guard bytes either side of the destination;
+- bad, closed and doubly closed handles; the handle table filling at `DOS_NFILES` (now in
+  `dosabi.h`) and freeing a slot; two handles on one file keeping separate positions;
+- and 100 open/read/close cycles as a soak.
+
+### The A/B
+
+| strobes | `dos` suite, as first written | after retiring `DOS_READ_RAW` |
+|---|---|---|
+| original | **fails 8 of 8 runs** | **fails 6 of 6 runs** |
+| staggered lanes | passes 8 of 8, 51 checks each | passes 6 of 6, 50 checks each |
+
+**How it failed as first written.** `DOS_READ` on a valid handle returned `DOS_EBADHANDLE`, and
+opening `DOS_NFILES` files stopped giving distinct handles. Seven runs showed the same three
+failures; the eighth showed two of them and then crashed at `pc=$82000004`. Both failures say
+`in_use[]`, the four-byte handle table, had changed, and nothing writes it except open and
+close. It sits at `$104DB0`, between the 512-byte staging buffer and the `FIL` objects FatFs reads
+on every call. That is the pattern `t_reads` measured: damage next to addresses being read hard.
+
+**How it fails now.** Retiring the diagnostic call made the DOS 352 bytes smaller, which moves
+everything, and the original strobes crash it instead:
+
+- five runs: an instruction fetch at the odd address `$1029DF`, one byte off a real target;
+- one run: `pc=$17F000`, the CPU executing the monitor's variables.
+
+Those are the signatures of the original hunt: control landing a byte off a legitimate address,
+and the CPU running data as code. The staggered strobes pass every run.
+
+On the same bitstream `fatfs` does the same. With the original strobes one of two runs crashed in
+`f_open` reading address 9, a corrupted pointer; with the stagger, two of two pass.
+
+### What does not reproduce, and why that fits
+
+The old reproductions do not fail on this bitstream, even with the original strobes:
+
+- the pre-staging source rebuilt from `fcdc55a`, with `cat.bin` byte-identical to the one that
+  failed three times in a row, ran 20 of 20;
+- `rdtest` ran 20 of 20.
+
+That is the fault's signature rather than evidence against it. Which cells get damaged depends on
+what is read and where, so the fault moves with both the code layout and the FPGA placement. That
+is how every earlier failure behaved: appearing and vanishing with rebuilds that did not touch
+the code under suspicion. The original events cannot be replayed, because their bitstreams had no
+strobe switch. For those the attribution is by signature; for `DOS_READ` itself it is now by
+measurement.
+
+### What changed
+
+- **The staging stays, for the design reason only:** FatFs never sees a user pointer. Its comment
+  in `syscall.c` no longer calls it a fix.
+- **`DOS_READ_RAW` and `firmware/dosapps/rdtest.c` are retired.** They existed to compare the two
+  read paths while the cause was unknown. Function 9 is now unused and rejected like any other
+  (`DOS_NCALLS` is 9).
+- **`DOS_NFILES` is in `dosabi.h`**, so a program can know the handle limit.
+
+**Gap:** the card holds one ten-byte file and the DOS cannot write (FatFs is read-only). So a read
+that spans several staging chunks or crosses a cluster is untested. That needs a file larger than
+512 bytes copied onto the card from a PC.

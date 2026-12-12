@@ -6,8 +6,7 @@ single pass proves nothing and a single failure proves little. Every claim about
 helped has to be a rate over a stated number of trials, because this project has twice "fixed"
 this class of bug on a three-run sample and been wrong both times.
 
-    tools/soaktest.py cat    --runs 12
-    tools/soaktest.py rdtest --runs 9
+    tools/soaktest.py cat --runs 12
 """
 import argparse, os, sys, time
 
@@ -17,7 +16,6 @@ from boardlib import (open_board, to_monitor, load, send, until, read_available,
 # What counts as success for each program, and what it is called on the card.
 PROGRAMS = {
     "cat":    dict(need=("Test file", "done"),        args="test.txt"),
-    "rdtest": dict(need=("SAME", "raw=$0000000A"),    args="test.txt"),
 }
 
 

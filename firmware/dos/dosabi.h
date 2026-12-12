@@ -19,13 +19,10 @@
 #define DOS_CLOSE   6   /* d1   = handle                  -> d0 = 0                       */
 #define DOS_SIZE    7   /* d1   = handle                  -> d0 = size in bytes           */
 #define DOS_ARGS    8   /*      -> d0 = a0 = the argument string, so C can use the return  */
-#define DOS_READ_RAW 9  /* d1 = handle, a0 = buffer, d2 = count -> d0 = bytes, or -1    */
-                        /* Diagnostic twin of DOS_READ that hands FatFs the CALLER's      */
-                        /* pointer instead of staging, and narrates what f_read did. Here  */
-                        /* so both paths exist in ONE binary: the bug moves with layout,   */
-                        /* so comparing two builds compares two layouts as well, which is  */
-                        /* how this hunt went wrong before.                                */
-#define DOS_NCALLS  10
+#define DOS_NCALLS  9
+
+#define DOS_NFILES  4   /* files a program may have open at once; DOS_OPEN past this gives */
+                        /* DOS_EIO                                                         */
 
 #define DOS_EBADCALL  (-1L)
 #define DOS_EBADHANDLE (-2L)

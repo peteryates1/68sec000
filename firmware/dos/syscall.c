@@ -11,41 +11,28 @@
 
 extern void trap1_entry(void);   /* syscall.S */
 extern void con_puts(const char *s);
-extern void con_puthex8(unsigned char v);
-extern void con_puthex32(unsigned long v);
 
 #define R_D0 0
 #define R_D1 1
 #define R_D2 2
 #define R_A0 8
 
-#define NFILES 4
+#define NFILES DOS_NFILES
 
 static FIL   files[NFILES];
 static char  in_use[NFILES];
 
 /* Reads are staged through a buffer the DOS owns rather than handing FatFs a pointer into the
- * calling program. Two reasons, one of them a bug.
+ * calling program, because the filesystem layer should never see a user pointer: validating it
+ * and copying is what lets a future version reject a bad one instead of letting FatFs write
+ * through it.
  *
- * The design reason: the filesystem layer should never see a user pointer. Validating it and
- * copying is what lets a future version reject a bad one instead of letting FatFs write through
- * it.
- *
- * The bug this was written for: handing FatFs a destination in the program's space appeared to
- * produce a short count -- f_read copied all ten bytes of a ten-byte file and reported five.
- *
- * THAT DIAGNOSIS IS NOW KNOWN TO BE WRONG, and the correction is kept here so nobody trusts it.
- * DOS_READ_RAW below hands FatFs the caller's own pointer, in this same binary, and measured
- * 10/10 and 8/8 correct against the same file -- so a destination in the program's address
- * space is not the trigger. The staging is retained for the design reason above, which stands on
- * its own, but it should not be read as a fix for anything.
- *
- * What the underlying fault actually is remains open. Reverting to the pre-staging source
- * produced three different failures in a row -- an illegal instruction partway through a valid
- * instruction, an address error fetching an odd address popped by an rts, and the CPU executing
- * the boot ROM's SRAM test pattern in high memory -- every one a corrupted PC rather than
- * corrupted code, with SRAM proved byte-identical to the ELF before and after. It then ran 15/15
- * clean and has not reproduced since. See docs/board-notes.md. */
+ * It was first written as a fix for a short count, and it was never that. The short count, and
+ * the crashes with a corrupted PC that followed it, were the SRAM corrupting its own contents
+ * when all sixteen outputs switch at once -- fixed in the glue by staggering the byte lanes. With
+ * the original strobes the `dos` suite fails every run (a valid handle reported as bad, because
+ * in_use[] below sits next to buffers FatFs reads hard); with the stagger it passes every run.
+ * See "DOS_READ, closed" in docs/board-notes.md. */
 static char  rdstage[512];
 static const char *prog_args = "";
 
@@ -150,35 +137,6 @@ void dos_syscall(unsigned long *regs)
         }
         if (r != DOS_EIO)
             r = got;
-        break;
-    }
-
-    case DOS_READ_RAW: {
-        /* The unstaged path, kept only to reproduce and measure the short count. Everything it
-         * prints comes from DOS-owned memory, so the program under test is not perturbed --
-         * instrumenting the PROGRAM is what moved the symptom last time. */
-        long h    = (long)regs[R_D1];
-        char *dst = (char *)regs[R_A0];
-        long want = (long)regs[R_D2];
-        UINT n = 0;
-        FRESULT fr;
-
-        if (!valid(h)) { r = DOS_EBADHANDLE; break; }
-
-        con_puts("\r\n  [raw dst=");  con_puthex32((unsigned long)dst);
-        con_puts(" want=");            con_puthex32((unsigned long)want);
-        con_puts(" fptr=");            con_puthex32((unsigned long)files[h].fptr);
-        con_puts(" size=");            con_puthex32((unsigned long)files[h].obj.objsize);
-
-        fr = f_read(&files[h], dst, (UINT)want, &n);
-
-        con_puts(" | fr=");            con_puthex8((unsigned char)fr);
-        con_puts(" n=");               con_puthex32((unsigned long)n);
-        con_puts(" fptr'=");           con_puthex32((unsigned long)files[h].fptr);
-        con_puts(" size'=");           con_puthex32((unsigned long)files[h].obj.objsize);
-        con_puts("]\r\n");
-
-        r = (fr == FR_OK) ? (long)n : DOS_EIO;
         break;
     }
     case DOS_CLOSE: {

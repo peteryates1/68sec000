@@ -105,7 +105,6 @@ lazy val fatTest = taskKey[Unit]("build the FatFs test, load it into SRAM and ru
 lazy val dosImage = taskKey[File]("build the DOS")
 lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
-lazy val rdtestApp = taskKey[Unit]("build firmware/dosapps/rdtest.c")
 lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
 lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
 lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
@@ -493,6 +492,15 @@ tests68k := {
                      "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
   suite("mstat", Seq("../dos/sd_spi", "../dos/diskio",
                      "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
+
+  // The system-call layer is tested from where programs see it, so this one is a DOS program:
+  // it links at $120000, talks only through TRAP #1 (dcon.c gives t.c a console over DOS_PUTS)
+  // and runtests.py starts the DOS before loading it. It needs the DOS image to be current too.
+  dosImage.value
+  buildM68kC(base, dir, m68kPrefix.value, Seq("-I../dos"),
+             Seq("../dos/cstart.S", "../dosapps/dosabi.S", "dosregs.S"),
+             Seq("t_dos", "t", "dcon", "../dos/minilibc", "../dos/m68kdiv"),
+             "../dosapps/app.ld", "t_dos", log)
 }
 
 test68k := {
@@ -503,15 +511,6 @@ test68k := {
   val rc = Process(Seq("python3", "-I", "-B", "tools/runtests.py"), base) !
     ProcessLogger(l => log.info(l), l => log.warn(l))
   if (rc != 0) sys.error(s"on-board tests failed (exit $rc)")
-}
-
-// Separate from dosApp so cat.c stays byte-identical: instrumenting the program under test is
-// what moved the symptom during the first DOS_READ hunt.
-rdtestApp := {
-  val base = (ThisBuild / baseDirectory).value
-  buildM68kC(base, base / "firmware" / "dosapps", m68kPrefix.value, Seq("-I../dos"),
-             Seq("../dos/cstart.S", "dosabi.S"), Seq("rdtest", "../dos/minilibc"),
-             "app.ld", "rdtest", streams.value.log)
 }
 
 dosApp := {
