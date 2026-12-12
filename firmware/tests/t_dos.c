@@ -6,7 +6,12 @@
  * is the contract in dosabi.h -- arguments in, result in %d0, every other register preserved,
  * the documented error codes -- with FatFs and the card taken as given (t_fatfs covers those).
  *
- * The card holds one file, test.txt, ten bytes, "Test file\n". Everything here reads it.
+ * Reading uses the card's one file, test.txt, ten bytes, "Test file\n". Writing happens in a
+ * directory of its own, dosw.tmp, which the suite clears first and removes at the end.
+ *
+ * Run as `go leave <path>` it is not a test at all: it writes "left open" to <path> and returns
+ * without closing the handle, so runtests.py's shell suite can check that the DOS closes -- and
+ * so flushes -- what a program leaves open.
  */
 #include "dosabi.h"
 #include "t.h"
@@ -18,6 +23,11 @@ void con_puts(const char *s);
 #define TESTFILE  "test.txt"
 #define FILESIZE  10
 #define SOAK      100
+#define WDIR      "dosw.tmp"
+#define WFILE     WDIR "/a.bin"
+#define WMOVED    WDIR "/b.bin"
+#define WOTHER    WDIR "/c.bin"
+#define WSIZE     3000
 
 static const char want[FILESIZE] = { 'T','e','s','t',' ','f','i','l','e','\n' };
 
@@ -25,6 +35,9 @@ static const char want[FILESIZE] = { 'T','e','s','t',' ','f','i','l','e','\n' };
  * reports and nothing either side of them. */
 #define GUARD 0xA5
 static unsigned char area[1100];
+static unsigned char big[WSIZE + 128];
+
+static unsigned char wpat(unsigned i) { return (unsigned char)(i * 13 + (i >> 9) + 5); }
 
 static void fill(void)
 {
@@ -95,6 +108,14 @@ int main(void)
     long h, h2, n, hs[DOS_NFILES];
     int i, ok;
 
+    if (args[0] == 'l' && args[1] == 'e' && args[2] == 'a' && args[3] == 'v' && args[4] == 'e'
+        && args[5] == ' ') {
+        h = dos_call(DOS_OPEN, DOS_O_CREATE | DOS_O_TRUNC, (void *)(args + 6), 0);
+        if (h >= 0)
+            dos_call(DOS_WRITE, h, "left open\n", 10);
+        return 0;                                   /* and deliberately no DOS_CLOSE */
+    }
+
     t_begin("dos");
 
     con_puts("   .. arguments and the call mechanism\r\n");
@@ -132,8 +153,8 @@ int main(void)
     t_checku((unsigned long)dclose(h), 0, "DOS_CLOSE returns 0");
 
     con_puts("   .. open, size, read\r\n");
-    t_checku((unsigned long)dopen("nosuch.txt"), (unsigned long)DOS_EIO,
-             "opening a missing file gives DOS_EIO");
+    t_checku((unsigned long)dopen("nosuch.txt"), (unsigned long)DOS_ENOENT,
+             "opening a missing file gives DOS_ENOENT");
     h = dopen(TESTFILE);
     t_check(h >= 0 && h < DOS_NFILES, "DOS_OPEN of " TESTFILE);
     t_checku((unsigned long)dsize(h), FILESIZE, "DOS_SIZE of " TESTFILE);
@@ -207,8 +228,8 @@ int main(void)
                 ok = 0;
     }
     t_check(ok, "DOS_NFILES opens give distinct handles");
-    t_checku((unsigned long)dopen(TESTFILE), (unsigned long)DOS_EIO,
-             "one more open fails with DOS_EIO");
+    t_checku((unsigned long)dopen(TESTFILE), (unsigned long)DOS_EMFILE,
+             "one more open fails with DOS_EMFILE");
     dclose(hs[1]);
     hs[1] = dopen(TESTFILE);
     t_check(hs[1] >= 0, "closing one frees a slot for the next open");
@@ -227,6 +248,140 @@ int main(void)
     t_check(same(area + 200, 4, FILESIZE - 4), "... with its own position");
     dclose(h);
     dclose(h2);
+
+    /* Writing. Everything happens in WDIR, cleared first in case a previous run died part-way.
+     * The file is 3000 bytes, so both directions cross the 512-byte staging buffer several times
+     * -- which also covers the multi-chunk read the card's one ten-byte file never could. */
+    con_puts("   .. writing: create, write, read back\r\n");
+    dos_call(DOS_DELETE, 0, WFILE, 0);
+    dos_call(DOS_DELETE, 0, WMOVED, 0);
+    dos_call(DOS_DELETE, 0, WOTHER, 0);
+    dos_call(DOS_DELETE, 0, WDIR, 0);
+    t_checku((unsigned long)dos_call(DOS_MKDIR, 0, WDIR, 0), 0, "DOS_MKDIR");
+    t_checku((unsigned long)dos_call(DOS_MKDIR, 0, WDIR, 0), (unsigned long)DOS_EEXIST,
+             "DOS_MKDIR of an existing directory gives DOS_EEXIST");
+    t_checku((unsigned long)dos_call(DOS_OPEN, DOS_O_WRITE, WFILE, 0), (unsigned long)DOS_ENOENT,
+             "DOS_O_WRITE alone does not create");
+    t_checku((unsigned long)dos_call(DOS_OPEN, 16, WFILE, 0), (unsigned long)DOS_EBADCALL,
+             "an unknown mode bit is rejected");
+    h = dos_call(DOS_OPEN, DOS_O_CREATE, WFILE, 0);
+    t_check(h >= 0 && h < DOS_NFILES, "DOS_O_CREATE creates it");
+    for (i = 0; i < WSIZE; i++)
+        big[i] = wpat(i);
+    n = dos_call_regs(DOS_WRITE, h, big, WSIZE, after);
+    t_checku((unsigned long)n, WSIZE, "DOS_WRITE of 3000 bytes, through the register check");
+    t_checku(changed(after, h, big, WSIZE, 0), 0,
+             "DOS_WRITE preserves every register but d0 (mask of those changed)");
+    t_checku((unsigned long)dsize(h), WSIZE, "DOS_SIZE says 3000");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 0), 0, "DOS_SEEK back to 0");
+    for (i = 0; i < WSIZE + 16; i++)
+        big[i] = GUARD;
+    t_checku((unsigned long)dread(h, big, WSIZE + 100), WSIZE,
+             "a 3100-byte read returns 3000, across six staging chunks");
+    ok = 1;
+    for (i = 0; i < WSIZE; i++)
+        if (big[i] != wpat(i))
+            ok = 0;
+    t_check(ok && big[WSIZE] == GUARD, "... every byte right, and nothing past them");
+    t_checku((unsigned long)dread(h, big, 10), 0, "then end of file");
+
+    con_puts("   .. seek, overwrite, extend\r\n");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 1000), 1000, "DOS_SEEK to 1000");
+    for (i = 0; i < 10; i++)
+        big[i] = 0xEE;
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, big, 10), 10, "overwrite 10 bytes");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 995), 995, "DOS_SEEK to 995");
+    t_checku((unsigned long)dread(h, big, 20), 20, "read 20 across the overwrite");
+    ok = 1;
+    for (i = 0; i < 20; i++)
+        if (big[i] != ((i >= 5 && i < 15) ? 0xEE : wpat(995 + i)))
+            ok = 0;
+    t_check(ok, "... the 10 bytes changed and their neighbours did not");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, -1), (unsigned long)DOS_EBADCALL,
+             "a negative offset gives DOS_EBADCALL");
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, big, -1), (unsigned long)DOS_EBADCALL,
+             "a negative count gives DOS_EBADCALL");
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, big, 0), 0, "a zero-byte write returns 0");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 5000), 5000,
+             "seeking past the end of a writable file...");
+    t_checku((unsigned long)dsize(h), 5000, "... extends it");
+    t_checku((unsigned long)dclose(h), 0, "DOS_CLOSE of a written file returns 0");
+
+    con_puts("   .. modes\r\n");
+    h = dopen(WFILE);
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, big, 1), (unsigned long)DOS_EACCES,
+             "a read-only handle cannot write");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 99999), 5000,
+             "seeking past the end of a read-only file stops at the end");
+    dclose(h);
+    h = dos_call(DOS_OPEN, DOS_O_WRITE, WFILE, 0);
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, "AB", 2), 2, "DOS_O_WRITE writes from 0");
+    t_checku((unsigned long)dsize(h), 5000, "... without cutting the file");
+    dclose(h);
+    h = dos_call(DOS_OPEN, DOS_O_APPEND, WFILE, 0);
+    t_checku((unsigned long)dos_call(DOS_WRITE, h, "WXYZ", 4), 4, "DOS_O_APPEND writes...");
+    t_checku((unsigned long)dsize(h), 5004, "... at the end");
+    t_checku((unsigned long)dos_call(DOS_SEEK, h, 0, 0), 0, "and can seek back");
+    t_check(dread(h, big, 2) == 2 && big[0] == 'A' && big[1] == 'B', "to read the start");
+    dclose(h);
+    h = dos_call(DOS_OPEN, DOS_O_TRUNC, WFILE, 0);
+    t_checku((unsigned long)dsize(h), 0, "DOS_O_TRUNC empties it");
+    dos_call(DOS_WRITE, h, "hello", 5);
+    dclose(h);
+    h = dos_call(DOS_OPEN, DOS_O_CREATE | DOS_O_TRUNC, WFILE, 0);
+    t_checku((unsigned long)dsize(h), 0, "DOS_O_CREATE | DOS_O_TRUNC empties an existing file");
+    dos_call(DOS_WRITE, h, "hello", 5);
+
+    con_puts("   .. in use, rename, delete\r\n");
+    t_checku((unsigned long)dopen(WFILE), (unsigned long)DOS_EACCES,
+             "a file open for writing cannot be opened again");
+    t_checku((unsigned long)dos_call(DOS_DELETE, 0, WFILE, 0), (unsigned long)DOS_EACCES,
+             "... or deleted");
+    dclose(h);
+    t_checku((unsigned long)dos_call(DOS_RENAME, (long)WMOVED, WFILE, 0), 0, "DOS_RENAME");
+    t_checku((unsigned long)dopen(WFILE), (unsigned long)DOS_ENOENT, "the old name is gone");
+    h = dopen(WMOVED);
+    t_check(h >= 0 && dread(h, big, 10) == 5 && big[0] == 'h' && big[4] == 'o',
+            "the new name has the contents");
+    dclose(h);
+    h = dos_call(DOS_OPEN, DOS_O_CREATE, WOTHER, 0);
+    dclose(h);
+    t_checku((unsigned long)dos_call(DOS_RENAME, (long)WOTHER, WMOVED, 0),
+             (unsigned long)DOS_EEXIST, "renaming onto an existing name gives DOS_EEXIST");
+    t_checku((unsigned long)dos_call(DOS_DELETE, 0, WDIR, 0), (unsigned long)DOS_EACCES,
+             "a directory that is not empty cannot be deleted");
+    t_checku((unsigned long)dos_call(DOS_DELETE, 0, WMOVED, 0), 0, "DOS_DELETE a file");
+    t_checku((unsigned long)dos_call(DOS_DELETE, 0, WMOVED, 0), (unsigned long)DOS_ENOENT,
+             "deleting it again gives DOS_ENOENT");
+    dos_call(DOS_DELETE, 0, WOTHER, 0);
+
+    /* Written data has to survive past the handle: two-chunk files, written, closed, reopened. */
+    con_puts("   .. write/close/read/delete soak\r\n");
+    for (i = 0; i < 50; i++) {
+        unsigned j;
+        ok = 0;
+        for (j = 0; j < 700; j++)
+            big[j] = (unsigned char)(wpat(j) + i);
+        h = dos_call(DOS_OPEN, DOS_O_CREATE | DOS_O_TRUNC, WFILE, 0);
+        if (h >= 0) {
+            ok = dos_call(DOS_WRITE, h, big, 700) == 700;
+            ok = (dclose(h) == 0) && ok;
+            for (j = 0; j < 700; j++)
+                big[j] = 0;
+            h = dopen(WFILE);
+            ok = ok && h >= 0 && dread(h, big, 1000) == 700;
+            for (j = 0; ok && j < 700; j++)
+                if (big[j] != (unsigned char)(wpat(j) + i))
+                    ok = 0;
+            if (h >= 0 && dclose(h) != 0)
+                ok = 0;
+        }
+        t_soak(ok);
+    }
+    t_soak_end("50 x write 700, close, reopen, read back", 0);
+    dos_call(DOS_DELETE, 0, WFILE, 0);
+    t_checku((unsigned long)dos_call(DOS_DELETE, 0, WDIR, 0), 0,
+             "DOS_DELETE of the emptied directory");
 
     /* The regression soak. With the SRAM's original strobes this suite fails every run; the
      * count is what shows whether that ever comes back. */

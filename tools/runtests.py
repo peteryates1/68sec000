@@ -18,38 +18,133 @@ import argparse, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardlib import open_board, to_monitor, load, send, until, read_available, dbg
 
-SUITES = ["bus", "reads", "sram", "sd", "fatfs", "dos", "mstat"]
+SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "mstat"]
 # Suites that are DOS programs rather than bare images, with the arguments `go` gives them. The
 # DOS is loaded and started first, then the suite goes to $120000 through the shell's `l`.
 DOS_SUITES = {"dos": "test.txt"}
 # Seconds a suite may run before it counts as hung. Most finish in well under a minute; the two
 # soaks are long on purpose -- t_reads makes some twenty million SRAM reads and t_mstat mounts the
-# card 600 times -- and a limit that cuts them off reports a hang that is not there.
-TIMEOUTS = {"reads": 600.0, "mstat": 900.0}
+# card 600 times -- and a limit that cuts them off reports a hang that is not there. t_fatw is
+# quick once the card's FSInfo sector holds a free-cluster count, but the first f_getfree on a
+# card where it does not scans the whole FAT: about 2.5 minutes on this one.
+TIMEOUTS = {"reads": 600.0, "mstat": 900.0, "fatw": 600.0}
 DEFAULT_TIMEOUT = 180.0
 RESULT = re.compile(r"RESULT (\S+) pass=(\d+) fail=(\d+)")
 # What the ROM prints when an exception lands in it, before its own prompt.
 CRASH = re.compile(r"(?:EXCEPTION|BUS/ADDRESS ERROR) v=")
 
 
+def start_dos(fd):
+    """Load and start the DOS from the monitor. Returns an error string, or None."""
+    dos = "firmware/dos/dos.bin"
+    if not os.path.exists(dos):
+        return f"{dos} does not exist -- run `sbt dosImage`"
+    if not load(fd, dos, "101000", "L", b"> "):
+        return "the DOS did not load with a verified checksum"
+    send(fd, "G 101000\r")
+    if b"A> " not in until(fd, b"A> ", 15):
+        return "the DOS did not reach its prompt"
+    return None
+
+
+def shell_suite(fd, timeout):
+    """The DOS shell's file commands, typed at it the way a person would. The only way to test
+    the shell is from outside it, so this suite runs on the host; it works in a directory of its
+    own, shw.tmp, cleared first and removed at the end."""
+    D = "shw.tmp"
+    cat, tdos = "firmware/dosapps/cat.bin", "firmware/tests/t_dos.bin"
+    for p in (cat, tdos):
+        if not os.path.exists(p):
+            return None, "", f"{p} does not exist -- run `sbt tests68k dosApp`"
+    e = start_dos(fd)
+    if e:
+        return None, "", e
+    log, tally = [], [0, 0]
+
+    def cmd(c, t=30.0):
+        """Type a command; return what it printed, without the echo and the next prompt."""
+        send(fd, c + "\r")
+        out = until(fd, b"A> ", t).decode("latin-1", "replace")
+        out = out[:-3] if out.endswith("A> ") else out
+        first = out.find("\n")
+        return out[first + 1:] if first >= 0 else ""
+
+    def check(ok, name, out=None):
+        tally[0 if ok else 1] += 1
+        if not ok:
+            log.append(f"   FAIL {name}" + (f"  [{out.strip()[-160:]!r}]" if out is not None else ""))
+
+    for p in ("cat.bin", "t2.txt", "t3.txt", "left.txt", '"A long name.txt"'):
+        cmd(f"del {D}/{p}")
+    cmd(f"del {D}")
+
+    out = cmd(f"md {D}");                 check(out.strip() == "", "md makes a directory", out)
+    out = cmd(f"md {D}");                 check("already exists" in out, "md again says so", out)
+    out = cmd("dir");                     check(D in out and "<DIR>" in out, "dir lists it", out)
+
+    size = os.path.getsize(cat)
+    check(load(fd, cat, "120000", "l", b"A> ") is not None, "l takes cat.bin")
+    out = cmd(f"save {D}/cat.bin")
+    check(f"saved {size} bytes from 00120000" in out, "save with no address writes what l took", out)
+    out = cmd(f"dir {D}");                check("cat.bin" in out and str(size) in out,
+                                                "dir shows it at the right size", out)
+    out = cmd(f"run {D}/cat.bin test.txt")
+    check("Test file" in out and "done" in out, "run the program the board saved", out)
+
+    out = cmd(f"copy test.txt {D}/t2.txt"); check("10 bytes" in out, "copy", out)
+    out = cmd(f"type {D}/t2.txt");          check("Test file" in out, "type the copy", out)
+    out = cmd(f"copy {D}/t2.txt {D}/t2.txt")
+    check("in use" in out, "copying a file onto itself is refused", out)
+    out = cmd(f"type {D}/t2.txt");          check("Test file" in out, "... and does not destroy it", out)
+    out = cmd(f"ren {D}/t2.txt {D}/t3.txt"); check(out.strip() == "", "ren", out)
+    out = cmd(f"type {D}/t2.txt");          check("no such file" in out, "the old name is gone", out)
+    out = cmd(f"type {D}/t3.txt");          check("Test file" in out, "the new one has the file", out)
+
+    out = cmd(f'copy test.txt "{D}/A long name.txt"'); check("10 bytes" in out, "copy to a quoted name", out)
+    out = cmd(f'type "{D}/A long name.txt"');          check("Test file" in out, "type a quoted name", out)
+    out = cmd(f"dir {D}")
+    check("A long name.txt  10" in out, "dir shows the whole long name, then its size", out)
+    out = cmd(f'del "{D}/A long name.txt"');           check(out.strip() == "", "del a quoted name", out)
+
+    check(load(fd, tdos, "120000", "l", b"A> ") is not None, "l takes t_dos.bin")
+    cmd(f"go leave {D}/left.txt")
+    out = cmd(f"type {D}/left.txt")
+    check("left open" in out, "a file a program leaves open is closed, and written, for it", out)
+
+    out = cmd(f"del {D}");                  check("denied" in out, "del of a full directory is refused", out)
+    for p in ("cat.bin", "t3.txt", "left.txt"):
+        out = cmd(f"del {D}/{p}");          check(out.strip() == "", f"del {p}", out)
+    out = cmd(f"del {D}");                  check(out.strip() == "", "del of the empty directory", out)
+    out = cmd("dir");                       check(D not in out and "test.txt" in out,
+                                                  "dir: it is gone, test.txt is not", out)
+    out = cmd("type nosuch.txt");           check("no such file (4)" in out,
+                                                  "errors are reported in words", out)
+
+    text = "\r\n".join(log + [f"RESULT shell pass={tally[0]} fail={tally[1]}"])
+    return ("shell", tally[0], tally[1]), text, ""
+
+
+# Suites driven from the host rather than run on the board.
+HOST_SUITES = {"shell": shell_suite}
+
+
 def run_suite(fd, name, timeout):
     """Returns (result_or_None, captured_text, note). The captured text is returned even when
     the suite fails, because what it managed to print before dying is the whole diagnosis --
     an earlier version threw it away and reported only "no RESULT line", which is useless."""
+    if name in HOST_SUITES:
+        if not to_monitor(fd):
+            return None, "", "could not reach the monitor prompt"
+        return HOST_SUITES[name](fd, timeout)
     path = f"firmware/tests/t_{name}.bin"
     if not os.path.exists(path):
         return None, "", f"{path} does not exist -- run `sbt tests68k`"
     if not to_monitor(fd):
         return None, "", "could not reach the monitor prompt"
     if name in DOS_SUITES:
-        dos = "firmware/dos/dos.bin"
-        if not os.path.exists(dos):
-            return None, "", f"{dos} does not exist -- run `sbt dosImage`"
-        if not load(fd, dos, "101000", "L", b"> "):
-            return None, "", "the DOS did not load with a verified checksum"
-        send(fd, "G 101000\r")
-        if b"A> " not in until(fd, b"A> ", 15):
-            return None, "", "the DOS did not reach its prompt"
+        e = start_dos(fd)
+        if e:
+            return None, "", e
         if not load(fd, path, "120000", "l", b"A> "):
             return None, "", "the suite did not load into the DOS with a verified checksum"
         send(fd, f"go {DOS_SUITES[name]}\r")

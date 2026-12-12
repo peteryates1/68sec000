@@ -5,7 +5,7 @@
 
 Nothing else in the build would stop a flag change, or a libgcc routine pulled in for the first
 time, from slipping in a 68020 instruction -- and the failure on hardware is an exception a long
-way from its cause. Each of the four checks below caught a real defect during bring-up; see
+way from its cause. Each of the checks below caught a real defect; see
 docs/board-notes.md.
 """
 
@@ -38,6 +38,14 @@ BRANCH = re.compile(r"\b(bsr|bra|bhi|bls|bcc|bcs|bne|beq|bvc|bvs|bpl|bmi|bge|blt
 #    disabled it: arithmetically correct, but misaligned, and the 68000 faults where the 68020
 #    would not.
 ODD_DISP = re.compile(r"(move|cmpi|cmp|tst|add|sub|and|or)[wl] .*%a[0-9]@\((\d+)\)")
+
+# 5. A byte swap. Nothing in this code base swaps bytes on purpose; `ror.w #8` / `rol.w #8` is what
+#    GCC leaves when it merges a little-endian byte-at-a-time load or store (FatFs's ld_word,
+#    st_word and friends) into one word or long access. Those helpers are byte-wise precisely so
+#    that alignment never matters, and the merged access can land on an odd address computed at
+#    run time -- the long-name writer's stores at dir + 1, 3, 5, 7 and 9 -- which rule 4 cannot
+#    see. -fno-expensive-optimizations and -fno-store-merging keep them out; this makes sure.
+BYTE_SWAP = re.compile(r"\bro[lr]w #8,")
 
 
 # A switch statement compiles to a jump table placed IN .text, and objdump disassembles .text
@@ -84,6 +92,8 @@ def main():
         m = ODD_DISP.search(line)
         if m and int(m.group(2)) % 2:
             hits.append("odd displacement:    " + line.strip())
+        if BYTE_SWAP.search(line):
+            hits.append("byte swap (merged):  " + line.strip())
         (suspect if desynced else bad).extend(hits)
         # Checked AFTER the line is classified, because the jmp itself is real code -- it is the
         # words following it that are table data.

@@ -21,8 +21,9 @@ extern void dos_set_args(const char *s);
 extern void dos_close_all(void);
 
 static FATFS fs;
-static FIL   fil;
+static FIL   fil, fil2;
 static DIR   dir;
+static unsigned long last_addr, last_len;   /* the last image `l` took, for `save` */
 static FILINFO fno;
 static char  line[128];
 static char  xfer[512];
@@ -34,9 +35,21 @@ static const char *skip_spaces(const char *p)
     return p;
 }
 
-/* Split off the first word in place, returning the rest. */
+/* Split off the first word in place, returning the rest. A word in double quotes may contain
+ * spaces -- long file names can -- and loses its quotes: `copy a.txt "My file.txt"`. */
 static char *split(char *p)
 {
+    if (*p == '"') {
+        char *d = p, *q = p + 1;         /* shift the quoted text left over the opening quote */
+        while (*q && *q != '"')
+            *d++ = *q++;
+        if (*q)
+            q++;                         /* past the closing quote */
+        *d = 0;
+        while (*q == ' ' || *q == '\t')
+            q++;
+        return q;
+    }
     while (*p && *p != ' ' && *p != '\t')
         p++;
     if (!*p)
@@ -59,19 +72,30 @@ static int same(const char *a, const char *b)
     return !*a && !*b;
 }
 
+/* FatFs's FRESULT, in words. Indexed by the code, which runs 0..19. */
+static const char *const fr_text[] = {
+    "ok", "disk error", "internal error", "card not ready", "no such file", "no such path",
+    "invalid name", "denied, or full", "already exists", "invalid object", "write protected",
+    "invalid drive", "not mounted", "no filesystem", "mkfs aborted", "timeout", "in use",
+    "out of memory", "too many open files", "invalid parameter" };
+
 static void err(const char *what, FRESULT fr)
 {
     con_puts(what);
-    con_puts(": error ");
+    con_puts(": ");
+    if ((unsigned)fr < sizeof fr_text / sizeof fr_text[0])
+        con_puts(fr_text[fr]);
+    con_puts(" (");
     con_putdec((unsigned long)fr);
-    con_puts("\n");
+    con_puts(")\n");
 }
 
-static void cmd_dir(const char *path)
+static void cmd_dir(char *path)
 {
     FRESULT fr;
     unsigned long files = 0, bytes = 0;
 
+    split(path);
     if (!*path)
         path = "/";
     fr = f_opendir(&dir, path);
@@ -87,7 +111,8 @@ static void cmd_dir(const char *path)
             int n = 0;
             const char *q = fno.fname;
             while (*q++) n++;
-            while (n++ < 14) con_putc(' ');
+            con_puts("  ");                       /* at least two spaces, for long names */
+            for (n += 2; n < 16; n++) con_putc(' ');
         }
         if (fno.fattrib & AM_DIR) {
             con_puts("<DIR>");
@@ -106,11 +131,12 @@ static void cmd_dir(const char *path)
     con_puts(" bytes\n");
 }
 
-static void cmd_type(const char *path)
+static void cmd_type(char *path)
 {
     FRESULT fr;
     UINT n;
 
+    split(path);
     if (!*path) { con_puts("type <file>\n"); return; }
     fr = f_open(&fil, path, FA_READ);
     if (fr != FR_OK) { err(path, fr); return; }
@@ -131,6 +157,66 @@ static void cmd_type(const char *path)
     }
     f_close(&fil);
     con_puts("\n");
+}
+
+static void cmd_del(char *path)
+{
+    FRESULT fr;
+    split(path);
+    if (!*path) { con_puts("del <file or empty directory>\n"); return; }
+    fr = f_unlink(path);
+    if (fr != FR_OK) err(path, fr);
+}
+
+static void cmd_md(char *path)
+{
+    FRESULT fr;
+    split(path);
+    if (!*path) { con_puts("md <directory>\n"); return; }
+    fr = f_mkdir(path);
+    if (fr != FR_OK) err(path, fr);
+}
+
+static void cmd_ren(char *from)
+{
+    char *to = split(from);
+    FRESULT fr;
+    split(to);
+    if (!*from || !*to) { con_puts("ren <old> <new>\n"); return; }
+    fr = f_rename(from, to);
+    if (fr != FR_OK) err(from, fr);
+}
+
+/* copy <from> <to> -- through the buffer `type` uses. The destination is created, or emptied if
+ * it exists; copying a file onto itself is refused by FatFs's lock ("in use"). */
+static void cmd_copy(char *from)
+{
+    char *to = split(from);
+    unsigned long total = 0;
+    FRESULT fr;
+    UINT n, w;
+
+    split(to);
+    if (!*from || !*to) { con_puts("copy <from> <to>\n"); return; }
+    fr = f_open(&fil, from, FA_READ);
+    if (fr != FR_OK) { err(from, fr); return; }
+    fr = f_open(&fil2, to, FA_WRITE | FA_CREATE_ALWAYS);
+    if (fr != FR_OK) { err(to, fr); f_close(&fil); return; }
+    for (;;) {
+        fr = f_read(&fil, xfer, sizeof xfer, &n);
+        if (fr != FR_OK) { err(from, fr); break; }
+        if (!n)
+            break;
+        fr = f_write(&fil2, xfer, n, &w);
+        if (fr != FR_OK) { err(to, fr); break; }
+        total += w;
+        if (w < n) { con_puts("card full\n"); break; }
+    }
+    f_close(&fil);
+    fr = f_close(&fil2);
+    if (fr != FR_OK) err(to, fr);
+    con_putdec(total);
+    con_puts(" bytes\n");
 }
 
 /* Load a program and call it. A called program rather than a jumped-to one, so an `rts` comes
@@ -182,10 +268,10 @@ static int parsehex(const char **pp, unsigned long *out)
  * monitor's L command speaks: both parameters on the command line and validated before the
  * board says READY, then <len> raw bytes and a 32-bit big-endian rotate-then-add checksum.
  *
- * Having it here as well as in the ROM is what makes the DOS self-sufficient for development.
- * FatFs is mounted read-only, so there is no way to put a program ON the card from the board --
- * this is how a program gets to $120000 to be run. And because the prompt also ends in "> ",
- * tools/m68kload.py drives the DOS without knowing the difference.
+ * Having it here as well as in the ROM is what makes the DOS self-sufficient for development:
+ * this is how a program gets to $120000 without the card, and `save` then puts it on the card.
+ * And because the prompt also ends in "> ", tools/m68kload.py drives the DOS without knowing the
+ * difference.
  *
  * The receive loop does not echo, for the same reason the ROM's does not: 115200 baud is a byte
  * every 87us, 543 clocks at 6.25MHz, and the UART has one byte of buffering and no overrun flag.
@@ -222,11 +308,49 @@ static void cmd_load(const char *args)
     con_puthex32(sum);
     if (sum == want) {
         con_puts(" ok\n");
+        last_addr = addr;
+        last_len  = len;
     } else {
         con_puts(" MISMATCH -- host said ");
         con_puthex32(want);
         con_puts("\n");
     }
+}
+
+/* save <file> [<addr> <len>] -- write memory to a file. With no address it writes the last
+ * image `l` took, so a program that arrived over the serial line goes onto the card in one more
+ * step: `l 120000 324`, then `save cat.bin`, and from then on `run cat.bin`. */
+static void cmd_save(char *name)
+{
+    const char *p = split(name);
+    unsigned long addr = last_addr, len = last_len;
+    FRESULT fr;
+    UINT w = 0;
+
+    if (*p && (!parsehex(&p, &addr) || !parsehex(&p, &len))) {
+        con_puts("save <file> [<addr> <len>]\n");
+        return;
+    }
+    if (!*name || !len) {
+        con_puts("save <file> [<addr> <len>] -- with no address, the last image l took\n");
+        return;
+    }
+    if (addr < 0x100000UL || addr + len > 0x180000UL || addr + len < addr) {
+        con_puts("range: must be inside the SRAM, 100000..180000\n");
+        return;
+    }
+    fr = f_open(&fil, name, FA_WRITE | FA_CREATE_ALWAYS);
+    if (fr != FR_OK) { err(name, fr); return; }
+    fr = f_write(&fil, (const void *)addr, (UINT)len, &w);
+    if (fr != FR_OK) err(name, fr);
+    else if (w < len) con_puts("card full\n");
+    fr = f_close(&fil);
+    if (fr != FR_OK) { err(name, fr); return; }
+    con_puts("saved ");
+    con_putdec((unsigned long)w);
+    con_puts(" bytes from ");
+    con_puthex32(addr);
+    con_puts("\n");
 }
 
 /* go [<addr>] [args] -- call a program already in memory, default $120000. The counterpart to
@@ -250,14 +374,20 @@ static void cmd_go(const char *args)
 
 static void cmd_help(void)
 {
-    con_puts("  dir [path]        list a directory\n"
-             "  type <file>       print a file\n"
-             "  run <file> [args] load a program from the card and call it\n"
-             "  l <addr> <len>    take a raw image over the serial line\n"
-             "  go [addr] [args]  call a program already in memory (default $120000)\n"
-             "  free              memory map\n"
-             "  bye               back to the ROM monitor\n"
-             "  ?                 this\n");
+    con_puts("  dir [path]              list a directory\n"
+             "  type <file>             print a file\n"
+             "  run <file> [args]       load a program from the card and call it\n"
+             "  l <addr> <len>          take a raw image over the serial line\n"
+             "  go [addr] [args]        call a program already in memory (default $120000)\n"
+             "  save <file> [addr len]  write memory to a file (default: what l took)\n"
+             "  copy <from> <to>        copy a file\n"
+             "  ren <old> <new>         rename or move\n"
+             "  del <path>              delete a file or an empty directory\n"
+             "  md <dir>                make a directory\n"
+             "  free                    memory map\n"
+             "  bye                     back to the ROM monitor\n"
+             "  ?                       this\n"
+             "  A name with spaces goes in double quotes.\n");
 }
 
 static void cmd_free(void)
@@ -308,6 +438,11 @@ int main(void)
                                                      cmd_run(p, a); }
         else if (same(cmd, "l") || same(cmd, "load")) cmd_load(rest);
         else if (same(cmd, "go"))                  cmd_go(rest);
+        else if (same(cmd, "save"))                cmd_save(rest);
+        else if (same(cmd, "copy"))                cmd_copy(rest);
+        else if (same(cmd, "ren") || same(cmd, "rename")) cmd_ren(rest);
+        else if (same(cmd, "del") || same(cmd, "rm"))     cmd_del(rest);
+        else if (same(cmd, "md") || same(cmd, "mkdir"))   cmd_md(rest);
         else if (same(cmd, "free"))                cmd_free();
         else if (same(cmd, "bye"))                 break;
         else { con_puts("unknown: "); con_puts(cmd); con_puts("\n"); }

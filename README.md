@@ -58,6 +58,13 @@ enabling the upper byte lane 60ns after the lower takes that to zero in 19.3 mil
 the same bitstream. See "The SRAM corrupts itself when all 16 outputs switch at once" in
 `docs/board-notes.md`.
 
+**The DOS can write to the card.** Files can be created, written, appended, truncated, renamed
+and deleted, and directories made and removed, from programs (six more system calls) and from
+the shell (`save`, `copy`, `ren`, `del`, `md`). A program that arrives over the serial line can
+now go onto the card from the board itself: `l` it, `save` it, `run` it. Each layer has its own
+suite -- SD block writes, FatFs writing, the system calls, the shell -- and the full set is
+9 suites, 235 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
+
 Monitor commands:
 
 | command | does |
@@ -156,7 +163,12 @@ partition starts. The card this was developed against looks like:
 | 8192 - 61,034,495 | FAT32 volume, 31.25GB |
 
 8191 spare sectors is eight times the entire SRAM, so an image cannot outgrow
-the gap.
+the gap. The limit on a boot image is the SRAM, not the gap: the ROM copies it into
+memory before running it and accepts only an image that fits between `$101000` and
+`$17F000`, so about 504KB (1,008 sectors). The rest of the gap is reachable only by code
+that reads the card itself. The `sd` test suite borrows sector 8190, at the top of the
+gap, to test block writes: it saves and restores it, and refuses to write at all if this
+card's partition or boot image would reach it.
 
 **Confirmed from both sides.** The card mounts on Linux, a file was added to it
 there, and afterwards all three regions of sector 0 are untouched and the board
@@ -452,8 +464,9 @@ the boot pass still covers the whole chip, because it runs before the table is c
 target, and the C demo is **215 bytes against 230 for the equivalent hand-written assembly**.
 Three flags are load-bearing rather than stylistic -- `-fno-expensive-optimizations`,
 `-funsigned-char` and `-fno-pic` -- and `tools/check68000.py` rejects any image containing an
-instruction this CPU cannot execute. All four of its checks caught a real defect during
-bring-up; see `docs/board-notes.md`, which is the part most worth reading before writing C here.
+instruction this CPU cannot execute. Each of its checks is there because of a defect this
+project actually hit; see `docs/board-notes.md`, which is the part most worth reading before
+writing C here. Writing to the card added a fourth load-bearing flag, `-fno-store-merging`.
 
 ChaN's **FatFs R0.16** is vendored in `firmware/dos/lib/fatfs/`, the same version the
 atari800-spinalhdl RP2040 supervisor uses. The port is `firmware/dos/diskio.c` -- five functions
@@ -469,9 +482,11 @@ Test file
 returned
 ```
 
-7,712 bytes of code, read-only, 8.3 names, 8 of 8 runs clean. Long filenames are now enabled:
-they had been disabled over what turned out to be a missing `ffunicode.c`, not a bug in the
-board (see `docs/board-notes.md`).
+It now reads and writes, with long file names. Writing was blocked for a while by the compiler:
+GCC's store-merging pass turns FatFs's careful byte-at-a-time stores into word stores, some at
+odd addresses, which a 68000 cannot do -- `-fno-store-merging` keeps them as bytes. Long file names
+had been disabled over what turned out to be a missing `ffunicode.c`, not a bug in the board.
+Both are in `docs/board-notes.md`.
 
 ## A hardware debugger in the FPGA
 
@@ -616,13 +631,27 @@ Test file
 | `run <file> [args]` | load a program from the card at `$120000` and call it |
 | `l <addr> <len>` | take a raw image over the serial line |
 | `go [addr] [args]` | call a program already in memory |
+| `save <file> [<addr> <len>]` | write memory to a file; with no address, the last image `l` took |
+| `copy <from> <to>` | copy a file |
+| `ren <old> <new>` | rename or move |
+| `del <path>` | delete a file or an empty directory |
+| `md <dir>` | make a directory |
 | `free` | memory map |
 | `bye` | back to the ROM monitor |
 
-`l` is there because FatFs is mounted **read-only**, so there is no way to put a program *on* the
-card from the board -- this is how one gets to `$120000` to be run. It speaks exactly the ROM
-monitor's protocol, and because the prompt also ends in `"> "`, `tools/m68kload.py` drives the
-DOS without knowing the difference.
+A name with spaces goes in double quotes: `copy test.txt "My notes.txt"`. Errors are reported in
+words, with FatFs's code after them: `nosuch.txt: no such file (4)`.
+
+`l` speaks exactly the ROM monitor's protocol, and because the prompt also ends in `"> "`,
+`tools/m68kload.py` drives the DOS without knowing the difference. With `save` it is how a
+program gets onto the card without a PC:
+
+```
+A> l 120000 324          (tools/m68kload.py sends cat.bin)
+A> save cat.bin
+saved 804 bytes from 00120000
+A> run cat.bin test.txt
+```
 
 ### The system call interface
 
@@ -635,6 +664,31 @@ dispatcher reads its arguments out of the frame and writes the result back into 
 saved `%d0`. That makes the entire register set usable as an ABI with nothing special-cased in
 assembly.
 
+| # | call | arguments | returns in `%d0` |
+|---|---|---|---|
+| 0 | `DOS_PUTC` | `d1.b` = character | 0 |
+| 1 | `DOS_PUTS` | `a0` = string | 0 |
+| 2 | `DOS_GETC` | | the character |
+| 3 | `DOS_GETS` | `a0` = buffer, `d1` = size | length |
+| 4 | `DOS_OPEN` | `a0` = path, `d1` = mode | handle |
+| 5 | `DOS_READ` | `d1` = handle, `a0` = buffer, `d2` = count | bytes read, 0 at the end |
+| 6 | `DOS_CLOSE` | `d1` = handle | 0 |
+| 7 | `DOS_SIZE` | `d1` = handle | size |
+| 8 | `DOS_ARGS` | | the argument string, also in `a0` |
+| 9 | `DOS_WRITE` | `d1` = handle, `a0` = buffer, `d2` = count | bytes written |
+| 10 | `DOS_SEEK` | `d1` = handle, `d2` = offset from the start | the new position |
+| 11 | `DOS_DELETE` | `a0` = path, a file or an empty directory | 0 |
+| 12 | `DOS_RENAME` | `a0` = old path, `d1` = new path | 0 |
+| 13 | `DOS_MKDIR` | `a0` = path | 0 |
+
+Modes for `DOS_OPEN` are ORed: 0 is read-only, which is what every program written before writing
+existed passes; `DOS_O_WRITE` (the file must exist), `DOS_O_CREATE`, `DOS_O_TRUNC` and
+`DOS_O_APPEND` each make the handle writable too. Failures are negative: `DOS_EBADCALL`,
+`DOS_EBADHANDLE`, `DOS_EIO`, `DOS_ENOENT`, `DOS_EEXIST`, `DOS_EACCES` (a read-only handle, a file
+in use, a directory that is not empty), `DOS_ENOSPC` and `DOS_EMFILE`. A file open for writing
+cannot be opened again or deleted until it is closed, and the DOS closes -- and so flushes --
+whatever a program leaves open when it returns.
+
 `firmware/dosapps/cat.c` is a program for it, and the point is what it does **not** contain: no
 UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes.
 
@@ -642,7 +696,10 @@ UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes
 
 Verified on hardware: the shell, `dir`, `type`, `free`, `bye`, `l` (driven by the host tool),
 `go` with arguments, and the system calls `DOS_PUTC`, `DOS_PUTS`, `DOS_GETS`, `DOS_OPEN`,
-`DOS_READ`, `DOS_CLOSE`, `DOS_SIZE` and `DOS_ARGS`.
+`DOS_READ`, `DOS_CLOSE`, `DOS_SIZE` and `DOS_ARGS`. Since writing: `save`, `copy`, `ren`, `del`
+and `md`, and `DOS_WRITE`, `DOS_SEEK`, `DOS_DELETE`, `DOS_RENAME` and `DOS_MKDIR`. All of it is
+under test: the `dos` suite holds the system calls to their contract from inside a program
+(94 checks), and the `shell` suite types at the shell from the host (27).
 
 ```
 A> go test.txt

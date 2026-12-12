@@ -1122,6 +1122,9 @@ correct output.
 
 ### Why FF_FS_READONLY stays at 1
 
+> **It is 0 now.** `-fno-store-merging` removes the store described here, and a second, worse one
+> the checker could not see -- see "Writing to the card" at the end of this file.
+
 Setting it to 0, which would make the configuration identical to the Pico's, is blocked by the
 toolchain rather than by choice. `check68000.py` rejects the result:
 
@@ -1362,7 +1365,8 @@ intermittent fault reads as "3 bad of 50" rather than as a suite that sometimes 
 and `reads` -- fill 64KB, then only read it in five bus patterns and eight data patterns, and count
 what changed. `reads` is the one that found the SRAM corrupting itself; see the section on that
 below. Then `dos`, the system-call layer tested from inside a DOS program -- see "DOS_READ,
-closed" at the end. With the fix every suite passes: 7 suites, 97 checks, 0 failed. The two
+closed" at the end -- and, with writing, `fatw` and `shell` (see "Writing to the card"). Every
+suite passes: 9 suites, 235 checks, 0 failed. The two
 soaks take minutes, so `runtests.py` allows them 600s and 900s against 180s for the rest. A suite
 that crashes into the monitor is reported as soon as the ROM prints the exception, not after its
 timeout.
@@ -1721,3 +1725,90 @@ measurement.
 **Gap:** the card holds one ten-byte file and the DOS cannot write (FatFs is read-only). So a read
 that spans several staging chunks or crosses a cluster is untested. That needs a file larger than
 512 bytes copied onto the card from a PC.
+
+*Closed since:* the DOS can write, so the `dos` suite makes its own 3,000-byte file and reads it
+back across six staging chunks, and `fatw` reads a 40,000-byte one across three clusters.
+
+## Writing to the card
+
+The DOS can now create, write, append, truncate, rename and delete files, and make and remove
+directories. It was built one layer at a time, each layer under its own test before the next one
+used it:
+
+| layer | suite | what it holds the layer to |
+|---|---|---|
+| SD block writes | `sd`, +15 checks | a write lands where it was sent, reads back exactly with a valid CRC (34 writes), touches neither neighbour, and fails cleanly past the end of the card |
+| FatFs writing | `fatw`, 52 checks | create, 40,000 bytes in odd-sized writes, overwrite, append, truncate, a long mixed-case name, rename, the lock rules, a remount, a 20-file soak -- and every cluster back afterwards |
+| system calls | `dos`, +44 checks | every open mode, `DOS_WRITE` across the staging buffer, seek, the in-use rules, rename and delete, the new error codes, registers preserved, a 50-file soak |
+| the shell | `shell`, 27 checks | typed at from the host: `md`, `l` then `save` then `run`, `copy` (and onto itself), `ren`, `del`, quoted names, and a file a program leaves open |
+
+Full gate after a cold reconfigure: 9 suites, 235 checks, 0 failed (514s).
+
+### The compiler had to be stopped from merging stores
+
+`FF_FS_READONLY` had been stuck at 1 because `check68000.py` rejected a word store at an odd
+displacement, `movew #3840,%a0@(11)`: FatFs's `dir[11] = AM_LFN; dir[12] = 0;`, two byte stores
+GCC's store-merging pass had joined. That was the visible one. Looking at what the pass did to the
+rest of `ff.c` found a worse one in the long-name writer, `put_lfn` (inlined into
+`dir_register`):
+
+```
+moveb %a1@(0,%d2:l),%d6       | LfnOfs[s]: 1, 3, 5, 7, 9, 14, ...
+movew %d1,%d7
+rorw  #8,%d7                  | FatFs's st_word, little-endian, merged into one access
+movew %d7,%a0@(0,%d6:l)       | a word store at dir + 1, 3, 5, 7 or 9
+```
+
+FatFs writes UTF-16 name characters a byte at a time precisely so that alignment never matters,
+and the merged store puts a word at an odd address computed at run time -- an address error on
+the first long file name created, and invisible to any static check of displacements. There
+were eleven byte swaps of that kind in the read-write `ff.o`, and none with the flag.
+
+`-mstrict-align` does not stop it (same code, byte for byte). `-fno-store-merging` does, for 252
+bytes of FatFs, and it is now in `m68kCFlags` for everything. `check68000.py` gained a fifth
+rule: any `ror.w #8` / `rol.w #8` fails the build, because nothing in this code swaps bytes on
+purpose and a merged little-endian access always leaves one behind. Every image is clean under
+it. The long-name test in `fatw` is the run-time check on the same thing.
+
+### What the SD card does after an error, measured
+
+The SD suite's first write test never ran: its safety check reads the MBR first, and that read
+failed, straight after the existing "read past the end fails cleanly" check. A failed read was
+taking the next command down with it -- the old suite had simply never issued one afterwards.
+Four throwaway probes printed the raw bytes:
+
+| sequence | what the card did |
+|---|---|
+| read past the end | R1=00, then error token 08 (out of range) -- correct |
+| then any command | R1=40, parameter error: the out-of-range status is clear-on-read and turns up in the *next* response |
+| CMD13 after the error | R1=40, status 80 -- read and cleared, but the next read still got R1=00 and then no token at all, ever |
+| extra clocks, then CMD13 | the same: no token |
+| CMD12 straight after the error | R1=40 rather than "illegal command" -- so the card thought a transfer was still running -- and every read after it worked |
+| CMD12 when nothing is wrong | R1=00: harmless |
+| write past the end | R1=00 and data response E5, **accepted**; only CMD13 shows it (40 80) |
+
+So after a read's error token this card stays in its sending-data state, even for a single block,
+until CMD12 stops it. The driver now ends every failed transfer with `recover()`: CMD12, wait out
+its busy, then CMD13 so the status reads clear -- after printing the failure report, so the
+report still shows the failing command's R1. And a write is not reported done until CMD13 says
+the programming succeeded, because the data response alone would have called a write past the
+end a success.
+
+### The first free-space query scans the whole FAT
+
+The first `fatw` run seemed to hang before its first check. The debugger said otherwise: the CPU
+was inside `sd_read_block`, reading sector after sector. Read-write FatFs reads the FAT32 FSInfo
+sector at mount, and this card's did not hold a usable free-cluster count, so the first
+`f_getfree` counted every cluster itself -- 14,904 FAT sectors at about 10ms each, some two and a
+half minutes. FatFs writes the count back to FSInfo when it next syncs, so it happens once; the
+suite now has 600 seconds so that the once is not reported as a hang.
+
+### What it does not do
+
+- **No clock.** `FF_FS_NORTC`: every file is dated 1 January 2026.
+- **A program that crashes loses what it had not closed.** The DOS closes a program's files when
+  it *returns*; an exception drops to the ROM monitor and the DOS never runs again, so unflushed
+  data is lost and clusters allocated to it may be left orphaned. A PC's fsck finds those.
+  Power loss mid-write is the same.
+- **Writes are synchronous and slow.** Each sector goes out as it fills, at roughly 10ms a
+  sector including the card's programming time; nothing is cached beyond FatFs's own buffers.

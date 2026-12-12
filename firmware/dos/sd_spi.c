@@ -234,6 +234,37 @@ static unsigned long arg_for(unsigned long lba)
  * everything disk_read can say into FR_DISK_ERR, which tells you nothing about which sector or
  * which stage of the transfer went wrong -- and "intermittent" is exactly the case where that
  * matters. */
+/* Recovery after any failed transfer. Worked out on this card with a probe rather than read off
+ * the specification, because the specification did not predict it:
+ *
+ *  - After a read's error token the card is still in its sending-data state, even for a single
+ *    block: every later read got R1=0 and then no token at all. Extra clocks and CMD13 did not
+ *    help; CMD12 (stop transmission) did, and it answered with R1=40 rather than "illegal
+ *    command", which is what says the card thought a transfer was still running.
+ *  - OUT_OF_RANGE is a clear-on-read status bit that the card reports as a parameter error
+ *    (R1=40) in the NEXT command's response until something reads it. A write past the end is
+ *    even ACCEPTED by its data response (E5); only CMD13 shows the error (R2 = 40 80).
+ *
+ * So: CMD12, wait out its busy, then CMD13 so the status reads clear. CMD12 when nothing needs
+ * stopping answered R1=0 here; on another card it might set illegal-command in its own response,
+ * which is harmless. Without this, a failed read took the next one down with it. */
+static void recover(void)
+{
+    unsigned long n;
+
+    cs(1);
+    sd_cmd(12, 0, 0x01);
+    for (n = 0; n < 200000UL && rx() != 0xFF; n++)
+        ;                                /* R1b: busy while it stops */
+    cs(0);
+    rx();
+    cs(1);
+    sd_cmd(13, 0, 0x01);
+    rx();                                /* R2's second byte */
+    cs(0);
+    rx();
+}
+
 static void read_fail(unsigned long lba, int stage, unsigned char tok)
 {
     con_puts("[sd read fail lba=");
@@ -294,39 +325,83 @@ data:
 fail:
     cs(0);
     rx(); rx();                          /* clocks with CS high, so a stuck card lets go */
-    read_fail(lba, stage, tok);
+    read_fail(lba, stage, tok);          /* first, so it reports the failing command's R1 */
+    recover();
     return 1;
 }
 
+static void write_fail(unsigned long lba, int stage, unsigned char tok)
+{
+    con_puts("[sd write fail lba=");
+    con_puthex32(lba);
+    con_puts(" stage=");
+    con_putdec((unsigned long)stage);
+    con_puts(" r1=");
+    con_puthex8(sd_last_r1);
+    con_puts(" tok=");
+    con_puthex8(tok);
+    con_puts("]\n");
+}
+
+/* One 512-byte block, CMD24. Stages, as write_fail reports them:
+ *   1  the card rejected CMD24 -- out of range, or not ready
+ *   2  the data response was not "accepted" (tok holds it: 0x0B CRC error, 0x0D write error)
+ *   3  the card was still busy programming after the counted time limit
+ *   4  CMD13 reports an error (r1, and tok = the second status byte): a failed program, or
+ *      OUT_OF_RANGE for a block past the end, which the data response does not show
+ * The data response only says the card took the block; whether the flash was programmed is in
+ * the status register, so a write is not reported done until CMD13 says so. */
 int sd_write_block(unsigned long lba, const unsigned char *buf)
 {
     int i;
+    int stage = 0;
+    unsigned char tok = 0;
     unsigned long n;
 
     if (sd_type == TYPE_NONE)
         return 2;
     cs(1);
-    if (sd_cmd(24, arg_for(lba), 0x01) != 0)
+    if (sd_cmd(24, arg_for(lba), 0x01) != 0) {
+        stage = 1;
         goto fail;
-    rx();
+    }
+    rx();                                /* at least one byte between response and token */
     xfer(0xFE);
     for (i = 0; i < 512; i++)
         xfer(buf[i]);
-    rx(); rx();                          /* dummy CRC */
-    if ((rx() & 0x1F) != 0x05)           /* data response: xxx0sss1, 010 = accepted */
+    rx(); rx();                          /* CRC: ignored in SPI mode unless CMD59 turned it on */
+    tok = rx();
+    if ((tok & 0x1F) != 0x05) {          /* data response: xxx0sss1, 010 = accepted */
+        stage = 2;
         goto fail;
+    }
     /* The card now holds MISO low while it programs flash, for up to 250ms. */
     for (n = 0; n < 200000UL; n++)
         if (rx())
-            goto done;
+            goto programmed;
+    stage = 3;
     goto fail;
 
-done:
+programmed:
+    /* CMD13's R2 response is R1 followed by a second status byte; both are zero when the
+     * programming succeeded. A write past the end gets this far -- its data response says
+     * accepted -- and only shows up here, as 40 80. Both bytes are read either way. */
+    {
+        unsigned char r1 = sd_cmd(13, 0, 0x01);
+        tok = rx();
+        if (r1 != 0 || tok != 0) {
+            stage = 4;
+            goto fail;
+        }
+    }
     cs(0);
+    rx();
     return 0;
 
 fail:
     cs(0);
     rx(); rx();
+    write_fail(lba, stage, tok);
+    recover();
     return 1;
 }

@@ -363,8 +363,16 @@ cDemo := {
 // instructions -- so check68000.py sees plausible-looking 68020 opcodes that are really table
 // data. That has produced a false positive twice now, each time sending a hunt after a compiler
 // bug that did not exist. Comparison chains cost a little speed and make the static check sound.
+//
+// -fno-store-merging keeps byte stores as byte stores. FatFs writes little-endian fields a byte
+// at a time precisely so that alignment never matters, and GCC's store-merging pass undoes that:
+// it turned `dir[11] = AM_LFN; dir[12] = 0` into one word store at an odd offset, and the
+// long-name writer's byte pairs into `ror.w #8` plus a word store at dir + 1, 3, 5, 7 and 9 --
+// computed addresses, so no static check can see that they are odd. (-mstrict-align does not
+// stop it.) It costs FatFs 252 bytes. check68000.py rejects any byte-swap sequence, which is
+// what a merge of little-endian bytes leaves behind.
 val m68kCFlags = Seq("-m68000", "-Os", "-fno-expensive-optimizations", "-funsigned-char",
-                     "-fno-jump-tables",
+                     "-fno-jump-tables", "-fno-store-merging",
                      "-ffreestanding", "-nostdlib", "-fno-builtin", "-fno-pic",
                      "-fomit-frame-pointer")
 
@@ -489,6 +497,8 @@ tests68k := {
   suite("sram",  Seq())
   suite("sd",    Seq("../dos/sd_spi"))
   suite("fatfs", Seq("../dos/sd_spi", "../dos/diskio",
+                     "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
+  suite("fatw",  Seq("../dos/sd_spi", "../dos/diskio",
                      "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))
   suite("mstat", Seq("../dos/sd_spi", "../dos/diskio",
                      "../dos/lib/fatfs/ff", "../dos/lib/fatfs/ffunicode"))

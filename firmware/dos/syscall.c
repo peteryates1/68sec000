@@ -22,10 +22,10 @@ extern void con_puts(const char *s);
 static FIL   files[NFILES];
 static char  in_use[NFILES];
 
-/* Reads are staged through a buffer the DOS owns rather than handing FatFs a pointer into the
- * calling program, because the filesystem layer should never see a user pointer: validating it
- * and copying is what lets a future version reject a bad one instead of letting FatFs write
- * through it.
+/* Reads and writes are staged through a buffer the DOS owns rather than handing FatFs a pointer
+ * into the calling program, because the filesystem layer should never see a user pointer:
+ * validating it and copying is what lets a future version reject a bad one instead of letting
+ * FatFs read or write through it.
  *
  * It was first written as a fix for a short count, and it was never that. The short count, and
  * the crashes with a corrupted PC that followed it, were the SRAM corrupting its own contents
@@ -33,7 +33,7 @@ static char  in_use[NFILES];
  * the original strobes the `dos` suite fails every run (a valid handle reported as bad, because
  * in_use[] below sits next to buffers FatFs reads hard); with the stagger it passes every run.
  * See "DOS_READ, closed" in docs/board-notes.md. */
-static char  rdstage[512];
+static char  stage[512];
 static const char *prog_args = "";
 
 void dos_set_args(const char *s)
@@ -68,17 +68,52 @@ static long sys_gets(char *buf, long max)
     return n;
 }
 
-static long sys_open(const char *path)
+/* FatFs's result codes, folded into the few a program can act on. */
+static long fr_err(FRESULT fr)
 {
+    if (fr == FR_OK)
+        return 0;
+    if (fr == FR_NO_FILE || fr == FR_NO_PATH || fr == FR_INVALID_NAME)
+        return DOS_ENOENT;
+    if (fr == FR_EXIST)
+        return DOS_EEXIST;
+    if (fr == FR_DENIED || fr == FR_LOCKED || fr == FR_WRITE_PROTECTED)
+        return DOS_EACCES;
+    return DOS_EIO;
+}
+
+#define DOS_O_ALL (DOS_O_WRITE | DOS_O_CREATE | DOS_O_TRUNC | DOS_O_APPEND)
+
+static long sys_open(const char *path, long mode)
+{
+    BYTE fa = FA_READ;
     int i;
+
+    if (mode & ~(long)DOS_O_ALL)
+        return DOS_EBADCALL;
+    if (mode)
+        fa |= FA_WRITE;
+    if (mode & DOS_O_CREATE)
+        fa |= (mode & DOS_O_TRUNC) ? FA_CREATE_ALWAYS : FA_OPEN_ALWAYS;
+
     for (i = 0; i < NFILES; i++)
         if (!in_use[i]) {
-            if (f_open(&files[i], path, FA_READ) != FR_OK)
-                return DOS_EIO;
+            FRESULT fr = f_open(&files[i], path, fa);
+            if (fr != FR_OK)
+                return fr_err(fr);
+            /* FA_CREATE_ALWAYS already emptied it; without CREATE the file had to exist. */
+            if ((mode & DOS_O_TRUNC) && !(mode & DOS_O_CREATE))
+                fr = f_truncate(&files[i]);
+            if (fr == FR_OK && (mode & DOS_O_APPEND))
+                fr = f_lseek(&files[i], f_size(&files[i]));
+            if (fr != FR_OK) {
+                f_close(&files[i]);
+                return fr_err(fr);
+            }
             in_use[i] = 1;
             return i;
         }
-    return DOS_EIO;
+    return DOS_EMFILE;
 }
 
 static int valid(long h)
@@ -107,7 +142,7 @@ void dos_syscall(unsigned long *regs)
         r = sys_gets((char *)regs[R_A0], (long)regs[R_D1]);
         break;
     case DOS_OPEN:
-        r = sys_open((const char *)regs[R_A0]);
+        r = sys_open((const char *)regs[R_A0], (long)regs[R_D1]);
         break;
     case DOS_READ: {
         long h    = (long)regs[R_D1];
@@ -121,14 +156,14 @@ void dos_syscall(unsigned long *regs)
         /* Chunked, because the staging buffer is one sector and the caller may ask for more. */
         while (want > 0) {
             UINT n = 0;
-            UINT chunk = (UINT)(want > (long)sizeof rdstage ? (long)sizeof rdstage : want);
-            if (f_read(&files[h], rdstage, chunk, &n) != FR_OK) {
+            UINT chunk = (UINT)(want > (long)sizeof stage ? (long)sizeof stage : want);
+            if (f_read(&files[h], stage, chunk, &n) != FR_OK) {
                 r = DOS_EIO;
                 break;
             }
             if (n == 0)
                 break;              /* end of file */
-            { UINT k; for (k = 0; k < n; k++) dst[k] = rdstage[k]; }
+            { UINT k; for (k = 0; k < n; k++) dst[k] = stage[k]; }
             dst  += n;
             got  += (long)n;
             want -= (long)n;
@@ -139,12 +174,65 @@ void dos_syscall(unsigned long *regs)
             r = got;
         break;
     }
+    case DOS_WRITE: {
+        long h          = (long)regs[R_D1];
+        const char *src = (const char *)regs[R_A0];
+        long want       = (long)regs[R_D2];
+        long done       = 0;
+        FRESULT fr      = FR_OK;
+
+        if (!valid(h)) { r = DOS_EBADHANDLE; break; }
+        if (want < 0) { r = DOS_EBADCALL; break; }
+        r = want;                       /* remembered, for telling "full" from "asked for 0" */
+        while (want > 0) {
+            UINT n = 0, k;
+            UINT chunk = (UINT)(want > (long)sizeof stage ? (long)sizeof stage : want);
+            for (k = 0; k < chunk; k++)
+                stage[k] = src[k];
+            fr = f_write(&files[h], stage, chunk, &n);
+            if (fr != FR_OK)
+                break;
+            src  += n;
+            done += (long)n;
+            want -= (long)n;
+            if (n < chunk)
+                break;                  /* FatFs writes short only when the card is full */
+        }
+        if (done)
+            r = done;                   /* what was written; an error shows on the next call */
+        else if (fr != FR_OK)
+            r = fr_err(fr);
+        else
+            r = r ? DOS_ENOSPC : 0;
+        break;
+    }
+    case DOS_SEEK: {
+        long h   = (long)regs[R_D1];
+        long ofs = (long)regs[R_D2];
+        FRESULT fr;
+
+        if (!valid(h)) { r = DOS_EBADHANDLE; break; }
+        if (ofs < 0) { r = DOS_EBADCALL; break; }
+        fr = f_lseek(&files[h], (FSIZE_t)ofs);
+        r = (fr == FR_OK) ? (long)f_tell(&files[h]) : fr_err(fr);
+        break;
+    }
+    case DOS_DELETE:
+        r = fr_err(f_unlink((const char *)regs[R_A0]));
+        break;
+    case DOS_RENAME:
+        r = fr_err(f_rename((const char *)regs[R_A0], (const char *)regs[R_D1]));
+        break;
+    case DOS_MKDIR:
+        r = fr_err(f_mkdir((const char *)regs[R_A0]));
+        break;
     case DOS_CLOSE: {
         long h = (long)regs[R_D1];
+        FRESULT fr;
         if (!valid(h)) { r = DOS_EBADHANDLE; break; }
-        f_close(&files[h]);
+        fr = f_close(&files[h]);        /* for a written file this is where the data goes out */
         in_use[h] = 0;
-        r = 0;
+        r = fr_err(fr);
         break;
     }
     case DOS_SIZE: {
