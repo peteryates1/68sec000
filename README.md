@@ -613,6 +613,22 @@ boot skips the card, as it does for any image. The host tools leave a running DO
 own before they load anything -- `tools/m68kload.py` would otherwise be loading over the DOS while
 it ran -- so `sbt installDos` works from either prompt.
 
+`sbt installApps` puts the programs that run under the DOS on the card, in `/bin`, so they can be
+run straight from the prompt after a power-on:
+
+```
+A> ls bin
+       809  cat.bin
+     10140  t_dos.bin
+A> bin/cat.bin test.txt
+A> bin/t_dos.bin test.txt          (the dos suite: ends RESULT dos pass=94 fail=0, in 28s)
+```
+
+The board writes them itself: `tools/dosput.py` sends each file with `l` and writes it with
+`save`, then checks the sizes `ls` reports, so the card never needs a PC. Any file can go on the
+same way -- `tools/dosput.py --dir games rogue.bin`. The other test suites cannot be run like
+this: they load at `$101000`, over the DOS, and bring their own SD driver and FatFs.
+
 ```
 68sec000 DOS
 TRAP #1 installed; help lists the commands

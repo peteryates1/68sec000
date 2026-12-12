@@ -67,3 +67,23 @@ def load(fd, path, addr, cmd, endm):
     out = until(fd, endm, 30).decode("latin-1","replace")
     line = next((x.strip() for x in out.split("\r\n") if "sum" in x), "")
     return line if " ok" in line else None
+
+
+def start_dos(fd, dos="firmware/dos/dos.bin"):
+    """Load and start the DOS from the monitor. Returns an error string, or None."""
+    if not os.path.exists(dos):
+        return f"{dos} does not exist -- run `sbt dosImage`"
+    if not load(fd, dos, "101000", "L", b"> "):
+        return "the DOS did not load with a verified checksum"
+    send(fd, "G 101000\r")
+    if b"A> " not in until(fd, b"A> ", 15):
+        return "the DOS did not reach its prompt"
+    return None
+
+def dos_cmd(fd, c, t=30.0):
+    """Type a command at the DOS; return what it printed, without the echo and the next prompt."""
+    send(fd, c + "\r")
+    out = until(fd, b"A> ", t).decode("latin-1", "replace")
+    out = out[:-3] if out.endswith("A> ") else out
+    first = out.find("\n")
+    return out[first + 1:] if first >= 0 else ""

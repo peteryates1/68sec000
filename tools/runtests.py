@@ -16,7 +16,8 @@ Exits non-zero if any suite fails or does not finish, so this is usable as a gat
 import argparse, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from boardlib import open_board, to_monitor, load, send, until, read_available, dbg
+from boardlib import (open_board, to_monitor, load, send, until, read_available, dbg,
+                      start_dos, dos_cmd)
 
 SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "mstat"]
 # Suites that are DOS programs rather than bare images, with the arguments `go` gives them. The
@@ -34,19 +35,6 @@ RESULT = re.compile(r"RESULT (\S+) pass=(\d+) fail=(\d+)")
 CRASH = re.compile(r"(?:EXCEPTION|BUS/ADDRESS ERROR) v=")
 
 
-def start_dos(fd):
-    """Load and start the DOS from the monitor. Returns an error string, or None."""
-    dos = "firmware/dos/dos.bin"
-    if not os.path.exists(dos):
-        return f"{dos} does not exist -- run `sbt dosImage`"
-    if not load(fd, dos, "101000", "L", b"> "):
-        return "the DOS did not load with a verified checksum"
-    send(fd, "G 101000\r")
-    if b"A> " not in until(fd, b"A> ", 15):
-        return "the DOS did not reach its prompt"
-    return None
-
-
 def shell_suite(fd, timeout):
     """The DOS shell's commands, typed at it the way a person would. The only way to test the
     shell is from outside it, so this suite runs on the host; it works in a directory of its own,
@@ -62,12 +50,7 @@ def shell_suite(fd, timeout):
     log, tally = [], [0, 0]
 
     def cmd(c, t=30.0):
-        """Type a command; return what it printed, without the echo and the next prompt."""
-        send(fd, c + "\r")
-        out = until(fd, b"A> ", t).decode("latin-1", "replace")
-        out = out[:-3] if out.endswith("A> ") else out
-        first = out.find("\n")
-        return out[first + 1:] if first >= 0 else ""
+        return dos_cmd(fd, c, t)
 
     def check(ok, name, out=None):
         tally[0 if ok else 1] += 1

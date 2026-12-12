@@ -29,6 +29,7 @@
 //   sbt runDos                    build the DOS, load it at $101000 and start it
 //   sbt installDos                build it and write it to the card as the boot image
 //   sbt dosApp                    build firmware/dosapps/cat.c, a program for the DOS
+//   sbt installApps               put the DOS programs (cat.bin, t_dos.bin) on the card in /bin
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -105,6 +106,7 @@ lazy val fatTest = taskKey[Unit]("build the FatFs test, load it into SRAM and ru
 lazy val dosImage = taskKey[File]("build the DOS")
 lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
+lazy val installApps = taskKey[Unit]("put the DOS programs on the card, in /bin, through the DOS itself")
 lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
 lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
 lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
@@ -456,6 +458,22 @@ installDos := {
   val base = (ThisBuild / baseDirectory).value
   loadAndRun(base, serialPort.value, dosImage.value, "101000", streams.value.log,
              extra = Seq("--install"))
+}
+
+// Every program the build makes that runs under the DOS, copied to /bin by the board itself:
+// tools/dosput.py sends each with the shell's `l` and writes it with `save`. The standalone suites
+// are not among them -- they load at $101000, over the DOS, and bring their own FatFs.
+installApps := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  dosApp.value
+  tests68k.value
+  val progs = Seq(base / "firmware" / "dosapps" / "cat.bin", base / "firmware" / "tests" / "t_dos.bin")
+  val cmd = Seq("python3", "-I", "-B", (base / "tools" / "dosput.py").getAbsolutePath) ++
+            progs.map(_.getAbsolutePath)
+  log.info(cmd.mkString(" "))
+  val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"dosput.py failed (exit $rc)")
 }
 
 // A program for the DOS: links at $120000 and reaches the outside world only through TRAP #1.
