@@ -42,10 +42,13 @@ def where(fd):
     return "?"
 
 def to_monitor(fd):
-    for _ in range(4):
+    # The DOS leaves with `exit`; a DOS from before the shell took Linux's names wants `bye`,
+    # and one may still be the boot image on a card. Each ignores the other's word.
+    words = ["exit", "bye"]
+    for i in range(6):
         w = where(fd)
         if w == "mon": return True
-        if w == "dos": send(fd, "bye\r"); drain(fd, 1.2)
+        if w == "dos": send(fd, words[i % 2] + "\r"); drain(fd, 1.2)
         else:          drain(fd, 1.0)
     return False
 

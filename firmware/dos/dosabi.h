@@ -56,7 +56,7 @@
 #define DOS_ENOSPC     (-7L)  /* the card is full: nothing could be written               */
 #define DOS_EMFILE     (-8L)  /* all DOS_NFILES handles are in use                        */
 
-/* Where `run` loads a program, and where programs must therefore link. A fixed address rather
+/* Where the shell loads a program to run it, and where programs must therefore link. A fixed address rather
  * than a relocation table: see the README. */
 #define DOS_PROG_BASE 0x120000UL
 #define DOS_PROG_MAX  0x040000UL   /* 256KB, and $160000 is still well below the DOS's stack */

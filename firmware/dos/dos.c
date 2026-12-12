@@ -8,7 +8,7 @@
  * Memory, all of it fixed rather than relocated (see the README for why):
  *   $000000  vector table, 256 bytes, write-protected in region 0
  *   $101000  this image
- *   $120000  where `run` loads a program, and where programs must link
+ *   $120000  where a program is loaded to run, and where programs must link
  *   $17F000  the ROM monitor's variables; the stack grows down from $180000
  */
 #include "board.h"
@@ -72,168 +72,293 @@ static int same(const char *a, const char *b)
     return !*a && !*b;
 }
 
-/* FatFs's FRESULT, in words. Indexed by the code, which runs 0..19. */
-static const char *const fr_text[] = {
-    "ok", "disk error", "internal error", "card not ready", "no such file", "no such path",
-    "invalid name", "denied, or full", "already exists", "invalid object", "write protected",
-    "invalid drive", "not mounted", "no filesystem", "mkfs aborted", "timeout", "in use",
-    "out of memory", "too many open files", "invalid parameter" };
-
-static void err(const char *what, FRESULT fr)
+/* Errors the way a Linux shell prints them -- "cat: x.txt: No such file or directory" -- from
+ * FatFs's FRESULT. The uncommon codes keep FatFs's number, which is what a diagnosis needs. */
+static void say(const char *cmd, const char *path, const char *why)
 {
-    con_puts(what);
+    con_puts(cmd);
     con_puts(": ");
-    if ((unsigned)fr < sizeof fr_text / sizeof fr_text[0])
-        con_puts(fr_text[fr]);
-    con_puts(" (");
+    if (path && *path) {
+        con_puts(path);
+        con_puts(": ");
+    }
+    con_puts(why);
+    con_puts("\n");
+}
+
+static void err(const char *cmd, const char *path, FRESULT fr)
+{
+    const char *why = 0;
+
+    if (fr == FR_NO_FILE || fr == FR_NO_PATH)  why = "No such file or directory";
+    else if (fr == FR_EXIST)                   why = "File exists";
+    else if (fr == FR_DENIED)                  why = "Permission denied";
+    else if (fr == FR_LOCKED)                  why = "Device or resource busy";
+    else if (fr == FR_INVALID_NAME)            why = "Invalid argument";
+    else if (fr == FR_WRITE_PROTECTED)         why = "Read-only file system";
+    if (why) {
+        say(cmd, path, why);
+        return;
+    }
+    con_puts(cmd);
+    con_puts(": ");
+    if (path && *path) {
+        con_puts(path);
+        con_puts(": ");
+    }
+    con_puts("Input/output error (FatFs ");
     con_putdec((unsigned long)fr);
     con_puts(")\n");
 }
 
-static void cmd_dir(char *path)
+static void usage(const char *text)
+{
+    con_puts("usage: ");
+    con_puts(text);
+    con_puts("\n");
+}
+
+/* 1 for a directory, 0 for a file, -1 if it is not there (FatFs's answer in *frp). The root has
+ * no directory entry of its own, so it is answered without asking. */
+static int is_dir(const char *path, FRESULT *frp)
 {
     FRESULT fr;
-    unsigned long files = 0, bytes = 0;
+    if (!*path || (path[0] == '/' && !path[1]))
+        return 1;
+    fr = f_stat(path, &fno);
+    if (frp)
+        *frp = fr;
+    if (fr != FR_OK)
+        return -1;
+    return (fno.fattrib & AM_DIR) ? 1 : 0;
+}
+
+/* `to` itself, or -- when it is an existing directory -- to/<the last part of from>, which is
+ * what cp and mv do with a directory as the destination. */
+static char target[300];
+static const char *into_dir(const char *to, const char *from)
+{
+    const char *base = from, *p;
+    char *d = target;
+
+    if (is_dir(to, 0) != 1)
+        return to;
+    for (p = from; *p; p++)
+        if (*p == '/')
+            base = p + 1;
+    for (p = to; *p && d < target + sizeof target - 2; )
+        *d++ = *p++;
+    if (d > target && d[-1] != '/')
+        *d++ = '/';
+    for (p = base; *p && d < target + sizeof target - 1; )
+        *d++ = *p++;
+    *d = 0;
+    return target;
+}
+
+static void putdec_right(unsigned long v, int width)
+{
+    char buf[11];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    while (width-- > n)
+        con_putc(' ');
+    while (n--)
+        con_putc(buf[n]);
+}
+
+/* One line of ls: the size right-aligned, then the name, a directory marked with a slash as
+ * ls -F does. Long names never run into anything, because the name comes last. */
+static void ls_entry(void)
+{
+    if (fno.fattrib & AM_DIR)
+        con_puts("          ");
+    else
+        putdec_right((unsigned long)fno.fsize, 10);
+    con_puts("  ");
+    con_puts(fno.fname);
+    if (fno.fattrib & AM_DIR)
+        con_putc('/');
+    con_puts("\n");
+}
+
+/* ls [path] -- a directory's contents; given a file, just that file, as ls does. */
+static void cmd_ls(char *path)
+{
+    FRESULT fr;
 
     split(path);
     if (!*path)
         path = "/";
     fr = f_opendir(&dir, path);
-    if (fr != FR_OK) { err("dir", fr); return; }
+    if (fr != FR_OK) {
+        if (f_stat(path, &fno) == FR_OK)
+            ls_entry();
+        else
+            err("ls", path, fr);
+        return;
+    }
     for (;;) {
         fr = f_readdir(&dir, &fno);
-        if (fr != FR_OK) { err("dir", fr); break; }
+        if (fr != FR_OK) { err("ls", path, fr); break; }
         if (!fno.fname[0])
             break;
-        con_puts("  ");
-        con_puts(fno.fname);
-        {   /* pad the name out so the sizes line up without a printf */
-            int n = 0;
-            const char *q = fno.fname;
-            while (*q++) n++;
-            con_puts("  ");                       /* at least two spaces, for long names */
-            for (n += 2; n < 16; n++) con_putc(' ');
-        }
-        if (fno.fattrib & AM_DIR) {
-            con_puts("<DIR>");
-        } else {
-            con_putdec((unsigned long)fno.fsize);
-            files++;
-            bytes += (unsigned long)fno.fsize;
-        }
-        con_puts("\n");
+        ls_entry();
     }
     f_closedir(&dir);
-    con_puts("  ");
-    con_putdec(files);
-    con_puts(" file(s), ");
-    con_putdec(bytes);
-    con_puts(" bytes\n");
 }
 
-static void cmd_type(char *path)
+/* cat <file>... -- each file in turn, as it is: no newline added. */
+static void cmd_cat(char *args)
 {
-    FRESULT fr;
-    UINT n;
+    if (!*args) { usage("cat <file>..."); return; }
+    while (*args) {
+        char *next = split(args);
+        FRESULT fr = f_open(&fil, args, FA_READ);
+        UINT n, i;
 
-    split(path);
-    if (!*path) { con_puts("type <file>\n"); return; }
-    fr = f_open(&fil, path, FA_READ);
-    if (fr != FR_OK) { err(path, fr); return; }
-    for (;;) {
-        fr = f_read(&fil, xfer, sizeof xfer, &n);
-        if (fr != FR_OK) { err(path, fr); break; }
-        if (!n)
-            break;
-        {   /* write it out byte by byte: the file is not NUL-terminated, and con_puts
-             * translates \n to CR LF which a raw terminal wants */
-            UINT i;
-            for (i = 0; i < n; i++) {
-                if (xfer[i] == '\n')
-                    con_putc('\r');
-                con_putc(xfer[i]);
+        if (fr != FR_OK) {
+            if (is_dir(args, 0) == 1) say("cat", args, "Is a directory");
+            else                      err("cat", args, fr);
+        } else {
+            for (;;) {
+                fr = f_read(&fil, xfer, sizeof xfer, &n);
+                if (fr != FR_OK) { err("cat", args, fr); break; }
+                if (!n)
+                    break;
+                /* byte by byte: the file is not NUL-terminated, and a raw terminal wants CR LF */
+                for (i = 0; i < n; i++) {
+                    if (xfer[i] == '\n')
+                        con_putc('\r');
+                    con_putc(xfer[i]);
+                }
             }
+            f_close(&fil);
         }
+        args = next;
     }
-    f_close(&fil);
-    con_puts("\n");
 }
 
-static void cmd_del(char *path)
+/* rm <file>... -- files only; a directory takes rmdir, as on Linux. */
+static void cmd_rm(char *args)
 {
-    FRESULT fr;
-    split(path);
-    if (!*path) { con_puts("del <file or empty directory>\n"); return; }
-    fr = f_unlink(path);
-    if (fr != FR_OK) err(path, fr);
+    if (!*args) { usage("rm <file>..."); return; }
+    while (*args) {
+        char *next = split(args);
+        FRESULT fr;
+        int d = is_dir(args, &fr);
+        if (d < 0)       err("rm", args, fr);
+        else if (d)      say("rm", args, "Is a directory");
+        else if ((fr = f_unlink(args)) != FR_OK) err("rm", args, fr);
+        args = next;
+    }
 }
 
-static void cmd_md(char *path)
+/* rmdir <dir>... -- empty directories only. */
+static void cmd_rmdir(char *args)
 {
-    FRESULT fr;
-    split(path);
-    if (!*path) { con_puts("md <directory>\n"); return; }
-    fr = f_mkdir(path);
-    if (fr != FR_OK) err(path, fr);
+    if (!*args) { usage("rmdir <dir>..."); return; }
+    while (*args) {
+        char *next = split(args);
+        FRESULT fr;
+        int d = is_dir(args, &fr);
+        if (d < 0)       err("rmdir", args, fr);
+        else if (!d)     say("rmdir", args, "Not a directory");
+        else if ((fr = f_unlink(args)) == FR_DENIED) say("rmdir", args, "Directory not empty");
+        else if (fr != FR_OK) err("rmdir", args, fr);
+        args = next;
+    }
 }
 
-static void cmd_ren(char *from)
+static void cmd_mkdir(char *args)
+{
+    if (!*args) { usage("mkdir <dir>..."); return; }
+    while (*args) {
+        char *next = split(args);
+        FRESULT fr = f_mkdir(args);
+        if (fr == FR_DENIED)   say("mkdir", args, "No space left on device");
+        else if (fr != FR_OK)  err("mkdir", args, fr);
+        args = next;
+    }
+}
+
+/* mv <from> <to> -- rename, or move into a directory. Unlike Linux it will not replace an
+ * existing file: FAT has no rename that replaces in one step, and deleting the target first
+ * would destroy the source when the two names are the same file (a long name and its 8.3
+ * alias). So it says "File exists", as mv -n would. */
+static void cmd_mv(char *from)
 {
     char *to = split(from);
+    const char *dest;
     FRESULT fr;
+
     split(to);
-    if (!*from || !*to) { con_puts("ren <old> <new>\n"); return; }
-    fr = f_rename(from, to);
-    if (fr != FR_OK) err(from, fr);
+    if (!*from || !*to) { usage("mv <from> <to>"); return; }
+    dest = into_dir(to, from);
+    fr = f_rename(from, dest);
+    if (fr != FR_OK)
+        err("mv", fr == FR_EXIST ? dest : from, fr);
 }
 
-/* copy <from> <to> -- through the buffer `type` uses. The destination is created, or emptied if
- * it exists; copying a file onto itself is refused by FatFs's lock ("in use"). */
-static void cmd_copy(char *from)
+/* cp <from> <to> -- through the buffer cat uses. The destination is created, or emptied if it
+ * exists, or is a directory to copy into; a file copied onto itself is refused by FatFs's lock. */
+static void cmd_cp(char *from)
 {
     char *to = split(from);
-    unsigned long total = 0;
+    const char *dest;
     FRESULT fr;
     UINT n, w;
 
     split(to);
-    if (!*from || !*to) { con_puts("copy <from> <to>\n"); return; }
+    if (!*from || !*to) { usage("cp <from> <to>"); return; }
     fr = f_open(&fil, from, FA_READ);
-    if (fr != FR_OK) { err(from, fr); return; }
-    fr = f_open(&fil2, to, FA_WRITE | FA_CREATE_ALWAYS);
-    if (fr != FR_OK) { err(to, fr); f_close(&fil); return; }
+    if (fr != FR_OK) {
+        if (is_dir(from, 0) == 1) say("cp", from, "Is a directory");
+        else                      err("cp", from, fr);
+        return;
+    }
+    dest = into_dir(to, from);
+    fr = f_open(&fil2, dest, FA_WRITE | FA_CREATE_ALWAYS);
+    if (fr != FR_OK) { err("cp", dest, fr); f_close(&fil); return; }
     for (;;) {
         fr = f_read(&fil, xfer, sizeof xfer, &n);
-        if (fr != FR_OK) { err(from, fr); break; }
+        if (fr != FR_OK) { err("cp", from, fr); break; }
         if (!n)
             break;
         fr = f_write(&fil2, xfer, n, &w);
-        if (fr != FR_OK) { err(to, fr); break; }
-        total += w;
-        if (w < n) { con_puts("card full\n"); break; }
+        if (fr != FR_OK) { err("cp", dest, fr); break; }
+        if (w < n) { say("cp", dest, "No space left on device"); break; }
     }
     f_close(&fil);
     fr = f_close(&fil2);
-    if (fr != FR_OK) err(to, fr);
-    con_putdec(total);
-    con_puts(" bytes\n");
+    if (fr != FR_OK)
+        err("cp", dest, fr);
 }
 
-/* Load a program and call it. A called program rather than a jumped-to one, so an `rts` comes
- * back here -- the same contract the ROM monitor's G command uses, and the reason the demo
- * images work unchanged under both. */
-static void cmd_run(const char *path, const char *args)
+/* Anything that is not a built-in is a program: its path, then its arguments, as a Linux shell
+ * takes them. A leading "./" is accepted and dropped -- there is no current directory, so every
+ * path starts at the root anyway. The program is loaded at $120000 and CALLED rather than jumped
+ * to, so an `rts` comes back here -- the contract the ROM monitor's G uses as well. */
+static void run_program(const char *path, const char *args)
 {
     FRESULT fr;
     UINT n;
 
-    if (!*path) { con_puts("run <file> [args]\n"); return; }
+    if (path[0] == '.' && path[1] == '/')
+        path += 2;
     fr = f_open(&fil, path, FA_READ);
-    if (fr != FR_OK) { err(path, fr); return; }
+    if (fr == FR_NO_FILE || fr == FR_NO_PATH || fr == FR_INVALID_NAME) {
+        say(path, 0, is_dir(path, 0) == 1 ? "Is a directory" : "command not found");
+        return;
+    }
+    if (fr != FR_OK) { err(path, 0, fr); return; }
     fr = f_read(&fil, (void *)DOS_PROG_BASE, (UINT)DOS_PROG_MAX, &n);
     f_close(&fil);
-    if (fr != FR_OK) { err(path, fr); return; }
-    if (!n) { con_puts("empty file\n"); return; }
+    if (fr != FR_OK) { err(path, 0, fr); return; }
+    if (!n) { say(path, 0, "empty file"); return; }
 
     dos_set_args(args);
     ((void (*)(void))DOS_PROG_BASE)();
@@ -282,11 +407,11 @@ static void cmd_load(const char *args)
     unsigned char *p;
 
     if (!parsehex(&args, &addr) || !parsehex(&args, &len) || !len) {
-        con_puts("l <addr> <len>\n");
+        usage("l <addr> <len>");
         return;
     }
     if (addr < 0x101000UL || addr + len > 0x17F000UL) {
-        con_puts("range: must fit inside 101000..17F000\n");
+        say("l", 0, "range: must fit inside 101000..17F000");
         return;
     }
 
@@ -319,7 +444,7 @@ static void cmd_load(const char *args)
 
 /* save <file> [<addr> <len>] -- write memory to a file. With no address it writes the last
  * image `l` took, so a program that arrived over the serial line goes onto the card in one more
- * step: `l 120000 324`, then `save cat.bin`, and from then on `run cat.bin`. */
+ * step: `l 120000 324`, then `save cat.bin`, and from then on `cat.bin`. */
 static void cmd_save(char *name)
 {
     const char *p = split(name);
@@ -328,24 +453,24 @@ static void cmd_save(char *name)
     UINT w = 0;
 
     if (*p && (!parsehex(&p, &addr) || !parsehex(&p, &len))) {
-        con_puts("save <file> [<addr> <len>]\n");
+        usage("save <file> [<addr> <len>]");
         return;
     }
     if (!*name || !len) {
-        con_puts("save <file> [<addr> <len>] -- with no address, the last image l took\n");
+        usage("save <file> [<addr> <len>] -- with no address, the last image l took");
         return;
     }
     if (addr < 0x100000UL || addr + len > 0x180000UL || addr + len < addr) {
-        con_puts("range: must be inside the SRAM, 100000..180000\n");
+        say("save", 0, "range: must be inside the SRAM, 100000..180000");
         return;
     }
     fr = f_open(&fil, name, FA_WRITE | FA_CREATE_ALWAYS);
-    if (fr != FR_OK) { err(name, fr); return; }
+    if (fr != FR_OK) { err("save", name, fr); return; }
     fr = f_write(&fil, (const void *)addr, (UINT)len, &w);
-    if (fr != FR_OK) err(name, fr);
-    else if (w < len) con_puts("card full\n");
+    if (fr != FR_OK)  err("save", name, fr);
+    else if (w < len) say("save", name, "No space left on device");
     fr = f_close(&fil);
-    if (fr != FR_OK) { err(name, fr); return; }
+    if (fr != FR_OK) { err("save", name, fr); return; }
     con_puts("saved ");
     con_putdec((unsigned long)w);
     con_puts(" bytes from ");
@@ -363,7 +488,7 @@ static void cmd_go(const char *args)
     if (parsehex(&p, &addr) == 0)
         addr = DOS_PROG_BASE;
     if (addr < 0x101000UL || addr >= 0x17F000UL) {
-        con_puts("range\n");
+        say("go", 0, "range: must be inside 101000..17F000");
         return;
     }
     dos_set_args(skip_spaces(p));
@@ -374,20 +499,22 @@ static void cmd_go(const char *args)
 
 static void cmd_help(void)
 {
-    con_puts("  dir [path]              list a directory\n"
-             "  type <file>             print a file\n"
-             "  run <file> [args]       load a program from the card and call it\n"
+    con_puts("  ls [path]               list a directory\n"
+             "  cat <file>...           print files\n"
+             "  cp <from> <to>          copy a file (into <to> if it is a directory)\n"
+             "  mv <from> <to>          rename or move (into <to> if it is a directory)\n"
+             "  rm <file>...            delete files\n"
+             "  mkdir <dir>...          make directories\n"
+             "  rmdir <dir>...          remove empty directories\n"
+             "  df                      card size and free space\n"
+             "  free                    memory map\n"
+             "  <program> [args]        load a program from the card at $120000 and run it\n"
              "  l <addr> <len>          take a raw image over the serial line\n"
              "  go [addr] [args]        call a program already in memory (default $120000)\n"
              "  save <file> [addr len]  write memory to a file (default: what l took)\n"
-             "  copy <from> <to>        copy a file\n"
-             "  ren <old> <new>         rename or move\n"
-             "  del <path>              delete a file or an empty directory\n"
-             "  md <dir>                make a directory\n"
-             "  free                    memory map\n"
-             "  bye                     back to the ROM monitor\n"
-             "  ?                       this\n"
-             "  A name with spaces goes in double quotes.\n");
+             "  exit                    back to the ROM monitor\n"
+             "  help                    this\n"
+             "  Names with spaces go in double quotes.\n");
 }
 
 static void cmd_free(void)
@@ -397,14 +524,33 @@ static void cmd_free(void)
              "  $120000  programs, ");
     con_putdec(DOS_PROG_MAX / 1024);
     con_puts("KB\n"
-             "  $17F000  monitor variables; stack grows down from $180000\n"
-             "  card     ");
-    con_putdec(sd_capacity_blocks() / 2048);
-    con_puts(" MB, FAT type ");
-    con_putdec((unsigned long)fs.fs_type);
-    con_puts(", cluster ");
-    con_putdec((unsigned long)fs.csize * 512);
-    con_puts(" bytes\n");
+             "  $17F000  monitor variables; stack grows down from $180000\n");
+}
+
+/* df -- the card, laid out as df -m does. The first call after mounting a card whose FSInfo
+ * sector holds no free count scans the whole FAT, which takes minutes; FatFs keeps the count
+ * from then on. */
+static void cmd_df(void)
+{
+    static const char *const kind[] = { "?", "FAT12", "FAT16", "FAT32", "exFAT" };
+    FATFS *pfs;
+    DWORD fre;
+    unsigned long total, avail, used;
+    FRESULT fr = f_getfree("", &fre, &pfs);
+
+    if (fr != FR_OK) { err("df", 0, fr); return; }
+    total = ((unsigned long)(pfs->n_fatent - 2) * pfs->csize) / 2048UL;
+    avail = ((unsigned long)fre * pfs->csize) / 2048UL;
+    used  = total - avail;
+    con_puts("Filesystem  Type    1M-blocks   Used  Available  Use%  Mounted on\n"
+             "sd0         ");
+    con_puts(pfs->fs_type <= 4 ? kind[pfs->fs_type] : kind[0]);
+    con_puts(" ");
+    putdec_right(total, 11);
+    putdec_right(used, 7);
+    putdec_right(avail, 11);
+    putdec_right(total ? (used * 100UL + total - 1) / total : 0, 5);
+    con_puts("%  /\n");
 }
 
 int main(void)
@@ -415,10 +561,10 @@ int main(void)
 
     if (!sd_present()) { con_puts("no card in the slot\n"); return 1; }
     fr = f_mount(&fs, "", 1);
-    if (fr != FR_OK) { err("mount", fr); return 1; }
+    if (fr != FR_OK) { err("mount", 0, fr); return 1; }
 
     dos_install_trap();
-    con_puts("TRAP #1 installed; ? for help\n\n");
+    con_puts("TRAP #1 installed; help lists the commands\n\n");
 
     for (;;) {
         char *rest;
@@ -431,21 +577,21 @@ int main(void)
             continue;
         rest = split((char *)cmd);
 
-        if (same(cmd, "?") || same(cmd, "help"))   cmd_help();
-        else if (same(cmd, "dir"))                 cmd_dir(rest);
-        else if (same(cmd, "type") || same(cmd, "cat")) cmd_type(rest);
-        else if (same(cmd, "run"))                 { char *p = rest; char *a = split(p);
-                                                     cmd_run(p, a); }
-        else if (same(cmd, "l") || same(cmd, "load")) cmd_load(rest);
+        if (same(cmd, "help"))                     cmd_help();
+        else if (same(cmd, "ls"))                  cmd_ls(rest);
+        else if (same(cmd, "cat"))                 cmd_cat(rest);
+        else if (same(cmd, "cp"))                  cmd_cp(rest);
+        else if (same(cmd, "mv"))                  cmd_mv(rest);
+        else if (same(cmd, "rm"))                  cmd_rm(rest);
+        else if (same(cmd, "mkdir"))               cmd_mkdir(rest);
+        else if (same(cmd, "rmdir"))               cmd_rmdir(rest);
+        else if (same(cmd, "df"))                  cmd_df();
+        else if (same(cmd, "free"))                cmd_free();
+        else if (same(cmd, "l"))                   cmd_load(rest);
         else if (same(cmd, "go"))                  cmd_go(rest);
         else if (same(cmd, "save"))                cmd_save(rest);
-        else if (same(cmd, "copy"))                cmd_copy(rest);
-        else if (same(cmd, "ren") || same(cmd, "rename")) cmd_ren(rest);
-        else if (same(cmd, "del") || same(cmd, "rm"))     cmd_del(rest);
-        else if (same(cmd, "md") || same(cmd, "mkdir"))   cmd_md(rest);
-        else if (same(cmd, "free"))                cmd_free();
-        else if (same(cmd, "bye"))                 break;
-        else { con_puts("unknown: "); con_puts(cmd); con_puts("\n"); }
+        else if (same(cmd, "exit"))                break;
+        else                                       run_program(cmd, rest);
     }
 
     con_puts("back to the monitor\n");

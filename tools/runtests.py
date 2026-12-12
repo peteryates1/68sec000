@@ -48,9 +48,9 @@ def start_dos(fd):
 
 
 def shell_suite(fd, timeout):
-    """The DOS shell's file commands, typed at it the way a person would. The only way to test
-    the shell is from outside it, so this suite runs on the host; it works in a directory of its
-    own, shw.tmp, cleared first and removed at the end."""
+    """The DOS shell's commands, typed at it the way a person would. The only way to test the
+    shell is from outside it, so this suite runs on the host; it works in a directory of its own,
+    shw.tmp, cleared first and removed at the end."""
     D = "shw.tmp"
     cat, tdos = "firmware/dosapps/cat.bin", "firmware/tests/t_dos.bin"
     for p in (cat, tdos):
@@ -74,51 +74,78 @@ def shell_suite(fd, timeout):
         if not ok:
             log.append(f"   FAIL {name}" + (f"  [{out.strip()[-160:]!r}]" if out is not None else ""))
 
-    for p in ("cat.bin", "t2.txt", "t3.txt", "left.txt", '"A long name.txt"'):
-        cmd(f"del {D}/{p}")
-    cmd(f"del {D}")
+    for p in ("cat.bin", "t2.txt", "t3.txt", "left.txt", '"A long name.txt"',
+              "sub/t2.txt", "sub/t3.txt"):
+        cmd(f"rm {D}/{p}")
+    cmd(f"rmdir {D}/sub")
+    cmd(f"rmdir {D}")
 
-    out = cmd(f"md {D}");                 check(out.strip() == "", "md makes a directory", out)
-    out = cmd(f"md {D}");                 check("already exists" in out, "md again says so", out)
-    out = cmd("dir");                     check(D in out and "<DIR>" in out, "dir lists it", out)
+    def quiet(out):
+        return out.strip() == ""
+
+    out = cmd(f"mkdir {D}");          check(quiet(out), "mkdir makes a directory", out)
+    out = cmd(f"mkdir {D}");          check(f"mkdir: {D}: File exists" in out, "mkdir again: File exists", out)
+    out = cmd("ls");                  check(f"  {D}/" in out and "  test.txt" in out,
+                                            "ls lists it, a directory marked with /", out)
+    out = cmd("df");                  check("FAT32" in out and "%  /" in out, "df", out)
+    out = cmd("cat test.txt test.txt"); check(out.count("Test file") == 2, "cat of two files", out)
 
     size = os.path.getsize(cat)
     check(load(fd, cat, "120000", "l", b"A> ") is not None, "l takes cat.bin")
     out = cmd(f"save {D}/cat.bin")
     check(f"saved {size} bytes from 00120000" in out, "save with no address writes what l took", out)
-    out = cmd(f"dir {D}");                check("cat.bin" in out and str(size) in out,
-                                                "dir shows it at the right size", out)
-    out = cmd(f"run {D}/cat.bin test.txt")
-    check("Test file" in out and "done" in out, "run the program the board saved", out)
+    out = cmd(f"ls {D}");             check(f"{size}  cat.bin" in out, "ls shows it at the right size", out)
+    out = cmd(f"{D}/cat.bin test.txt")
+    check("Test file" in out and "done" in out, "run the program the board saved, by its path", out)
+    out = cmd(f"./{D}/cat.bin test.txt")
+    check("Test file" in out and "done" in out, "... and as ./path", out)
+    out = cmd("nosuch.bin");          check("nosuch.bin: command not found" in out,
+                                            "a name that is neither built in nor a file", out)
 
-    out = cmd(f"copy test.txt {D}/t2.txt"); check("10 bytes" in out, "copy", out)
-    out = cmd(f"type {D}/t2.txt");          check("Test file" in out, "type the copy", out)
-    out = cmd(f"copy {D}/t2.txt {D}/t2.txt")
-    check("in use" in out, "copying a file onto itself is refused", out)
-    out = cmd(f"type {D}/t2.txt");          check("Test file" in out, "... and does not destroy it", out)
-    out = cmd(f"ren {D}/t2.txt {D}/t3.txt"); check(out.strip() == "", "ren", out)
-    out = cmd(f"type {D}/t2.txt");          check("no such file" in out, "the old name is gone", out)
-    out = cmd(f"type {D}/t3.txt");          check("Test file" in out, "the new one has the file", out)
+    out = cmd(f"cp test.txt {D}/t2.txt");  check(quiet(out), "cp", out)
+    out = cmd(f"cat {D}/t2.txt");          check("Test file" in out, "cat the copy", out)
+    out = cmd(f"cp {D}/t2.txt {D}/t2.txt"); check("Device or resource busy" in out,
+                                                  "cp of a file onto itself is refused", out)
+    out = cmd(f"cat {D}/t2.txt");          check("Test file" in out, "... and does not destroy it", out)
+    out = cmd(f"mkdir {D}/sub");           check(quiet(out), "mkdir a subdirectory", out)
+    out = cmd(f"cp {D}/t2.txt {D}/sub");   check(quiet(out), "cp into a directory", out)
+    out = cmd(f"cat {D}/sub/t2.txt");      check("Test file" in out, "... keeps the name", out)
+    out = cmd(f"mv {D}/t2.txt {D}/t3.txt"); check(quiet(out), "mv renames", out)
+    out = cmd(f"cat {D}/t2.txt");          check(f"cat: {D}/t2.txt: No such file or directory" in out,
+                                                 "the old name is gone", out)
+    out = cmd(f"cat {D}/t3.txt");          check("Test file" in out, "the new name has the file", out)
+    out = cmd(f"cp {D}/t3.txt {D}/sub/t3.txt")
+    out = cmd(f"mv {D}/t3.txt {D}/sub/t3.txt"); check("File exists" in out,
+                                                      "mv will not replace an existing file", out)
+    out = cmd(f"rm {D}/sub/t3.txt")
+    out = cmd(f"mv {D}/t3.txt {D}/sub");   check(quiet(out), "mv into a directory", out)
+    out = cmd(f"ls {D}/sub");              check("  t3.txt" in out and "  t2.txt" in out,
+                                                 "... and both files are there", out)
+    out = cmd(f"rm {D}/sub");              check(f"rm: {D}/sub: Is a directory" in out,
+                                                 "rm refuses a directory", out)
+    out = cmd(f"rmdir {D}/sub");           check(f"rmdir: {D}/sub: Directory not empty" in out,
+                                                 "rmdir refuses one that is not empty", out)
+    out = cmd(f"rmdir {D}/sub/t2.txt");    check("Not a directory" in out, "rmdir refuses a file", out)
+    out = cmd(f"rm {D}/sub/t2.txt {D}/sub/t3.txt"); check(quiet(out), "rm of two files at once", out)
+    out = cmd(f"rmdir {D}/sub");           check(quiet(out), "rmdir of the emptied directory", out)
 
-    out = cmd(f'copy test.txt "{D}/A long name.txt"'); check("10 bytes" in out, "copy to a quoted name", out)
-    out = cmd(f'type "{D}/A long name.txt"');          check("Test file" in out, "type a quoted name", out)
-    out = cmd(f"dir {D}")
-    check("A long name.txt  10" in out, "dir shows the whole long name, then its size", out)
-    out = cmd(f'del "{D}/A long name.txt"');           check(out.strip() == "", "del a quoted name", out)
+    out = cmd(f'cp test.txt "{D}/A long name.txt"'); check(quiet(out), "cp to a quoted name", out)
+    out = cmd(f'cat "{D}/A long name.txt"');         check("Test file" in out, "cat a quoted name", out)
+    out = cmd(f"ls {D}");                            check("10  A long name.txt" in out,
+                                                           "ls shows the whole long name", out)
+    out = cmd(f'rm "{D}/A long name.txt"');          check(quiet(out), "rm a quoted name", out)
 
     check(load(fd, tdos, "120000", "l", b"A> ") is not None, "l takes t_dos.bin")
     cmd(f"go leave {D}/left.txt")
-    out = cmd(f"type {D}/left.txt")
+    out = cmd(f"cat {D}/left.txt")
     check("left open" in out, "a file a program leaves open is closed, and written, for it", out)
 
-    out = cmd(f"del {D}");                  check("denied" in out, "del of a full directory is refused", out)
-    for p in ("cat.bin", "t3.txt", "left.txt"):
-        out = cmd(f"del {D}/{p}");          check(out.strip() == "", f"del {p}", out)
-    out = cmd(f"del {D}");                  check(out.strip() == "", "del of the empty directory", out)
-    out = cmd("dir");                       check(D not in out and "test.txt" in out,
-                                                  "dir: it is gone, test.txt is not", out)
-    out = cmd("type nosuch.txt");           check("no such file (4)" in out,
-                                                  "errors are reported in words", out)
+    out = cmd(f"rm {D}/cat.bin {D}/left.txt"); check(quiet(out), "rm the rest", out)
+    out = cmd(f"rmdir {D}");               check(quiet(out), "rmdir the test directory", out)
+    out = cmd("ls");                       check(D not in out and "test.txt" in out,
+                                                 "ls: it is gone, test.txt is not", out)
+    out = cmd("cat nosuch.txt");           check("cat: nosuch.txt: No such file or directory" in out,
+                                                 "errors are reported as Linux words them", out)
 
     text = "\r\n".join(log + [f"RESULT shell pass={tally[0]} fail={tally[1]}"])
     return ("shell", tally[0], tally[1]), text, ""

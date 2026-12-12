@@ -126,6 +126,20 @@ def main():
         ok, seen = wait_for(fd, b"> ", 2.0)
         if not ok:
             sys.exit(f"no prompt from the monitor on {args.port} -- saw {seen!r}")
+        # The DOS prompts "A> " -- and it is what the board boots into once it is installed on
+        # the card. It understands L too, but loading at its own address would overwrite it while
+        # it runs, and I (install) is the ROM's alone. So leave it for the monitor first.
+        # A DOS from before the shell took Linux's names leaves with `bye` instead.
+        if seen.rstrip(b"\x00").endswith(b"A> "):
+            for word in ("exit", "bye"):
+                type_line(fd, word)
+                ok, seen = wait_for(fd, b"back to the monitor", 3.0)
+                if ok:
+                    ok = wait_for(fd, b"\n> ", 3.0, seen)[0]
+                    break
+            if not ok:
+                sys.exit("the DOS was running and did not exit to the monitor")
+            print("--- left the DOS for the monitor")
 
         type_line(fd, f"L {addr:X} {len(data):X}")
         ok, seen = wait_for(fd, b"READY\r\n", 3.0)

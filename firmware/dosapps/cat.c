@@ -39,7 +39,7 @@ int main(void)
     puts_("]\n");
 
     if (!*args) {
-        puts_("usage: go <file>   (or: run cat.bin <file>)\n");
+        puts_("usage: cat.bin <file>   (or, after l: go <file>)\n");
         return 1;
     }
 

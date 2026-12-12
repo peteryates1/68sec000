@@ -60,10 +60,10 @@ the same bitstream. See "The SRAM corrupts itself when all 16 outputs switch at 
 
 **The DOS can write to the card.** Files can be created, written, appended, truncated, renamed
 and deleted, and directories made and removed, from programs (six more system calls) and from
-the shell (`save`, `copy`, `ren`, `del`, `md`). A program that arrives over the serial line can
-now go onto the card from the board itself: `l` it, `save` it, `run` it. Each layer has its own
+the shell (`save`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`). A program that arrives over the serial
+line can now go onto the card from the board itself: `l` it, `save` it, run it. Each layer has its own
 suite -- SD block writes, FatFs writing, the system calls, the shell -- and the full set is
-9 suites, 235 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
+9 suites, 247 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
 
 Monitor commands:
 
@@ -607,40 +607,62 @@ code**. The ROM is 8KB and every change to it costs a Quartus compile; this is a
 round trip. The ROM keeps only the jobs that have to be there: bootstrap, the vector table
 handover, and a monitor to fall back to.
 
+`sbt installDos` writes it to the card as the boot image, so the board comes up in the DOS at
+power-on with nothing attached; `exit` drops to the monitor. A character waiting in the UART at
+boot skips the card, as it does for any image. The host tools leave a running DOS for the monitor on their
+own before they load anything -- `tools/m68kload.py` would otherwise be loading over the DOS while
+it ran -- so `sbt installDos` works from either prompt.
+
 ```
 68sec000 DOS
-TRAP #1 installed; ? for help
+TRAP #1 installed; help lists the commands
 
+A> ls
+        10  test.txt
+A> cat test.txt
+Test file
+A> df
+Filesystem  Type    1M-blocks   Used  Available  Use%  Mounted on
+sd0         FAT32       29799      0      29799    0%  /
 A> free
   $000000  vector table, 256 bytes, write-protected
   $101000  this DOS
   $120000  programs, 256KB
   $17F000  monitor variables; stack grows down from $180000
-  card     29818 MB, FAT type 3, cluster 16384 bytes
-A> dir
-  TEST.TXT      10
-  1 file(s), 10 bytes
-A> type test.txt
-Test file
 ```
+
+The commands take Linux's names and, as far as a single-user FAT card allows, Linux's behaviour:
 
 | command | does |
 |---|---|
-| `dir [path]` | list a directory |
-| `type <file>` | print a file |
-| `run <file> [args]` | load a program from the card at `$120000` and call it |
+| `ls [path]` | list a directory: size, then name; a directory ends in `/`, as `ls -F` shows it |
+| `cat <file>...` | print files |
+| `cp <from> <to>` | copy a file; into `<to>` if it is a directory |
+| `mv <from> <to>` | rename, or move into `<to>` if it is a directory |
+| `rm <file>...` | delete files -- a directory takes `rmdir` |
+| `mkdir <dir>...` | make directories |
+| `rmdir <dir>...` | remove empty directories |
+| `df` | the card's size and free space |
+| `free` | the memory map |
+| `<program> [args]` | anything else is a program on the card: loaded at `$120000` and called; `./` is optional |
 | `l <addr> <len>` | take a raw image over the serial line |
 | `go [addr] [args]` | call a program already in memory |
 | `save <file> [<addr> <len>]` | write memory to a file; with no address, the last image `l` took |
-| `copy <from> <to>` | copy a file |
-| `ren <old> <new>` | rename or move |
-| `del <path>` | delete a file or an empty directory |
-| `md <dir>` | make a directory |
-| `free` | memory map |
-| `bye` | back to the ROM monitor |
+| `exit` | back to the ROM monitor |
+| `help` | the list |
 
-A name with spaces goes in double quotes: `copy test.txt "My notes.txt"`. Errors are reported in
-words, with FatFs's code after them: `nosuch.txt: no such file (4)`.
+`l`, `go` and `save` have no Linux counterpart and keep the monitor's names. There is no current
+directory, so every path starts at the root, and there are no wildcards. Where FAT forces a
+difference, it is the safe one: `mv` will not replace an existing file (FAT has no rename that
+replaces, and a long name and its 8.3 alias are the same file, so removing the target first could
+remove the source); it says so, as `mv -n` would. A name with spaces goes in double quotes:
+`cp test.txt "My notes.txt"`. Errors are worded as Linux words them -- `cat: nosuch.txt: No such
+file or directory`, `rmdir: notes: Directory not empty` -- and anything FatFs reports that has no
+such wording is an I/O error with FatFs's own code after it.
+
+`df` can be slow once. FAT32 keeps a free-cluster count in its FSInfo sector; when a card's
+count is missing or invalid, the first `df` counts every cluster itself (about two and a half
+minutes on this 32GB card), and FatFs keeps the count from then on.
 
 `l` speaks exactly the ROM monitor's protocol, and because the prompt also ends in `"> "`,
 `tools/m68kload.py` drives the DOS without knowing the difference. With `save` it is how a
@@ -650,7 +672,7 @@ program gets onto the card without a PC:
 A> l 120000 324          (tools/m68kload.py sends cat.bin)
 A> save cat.bin
 saved 804 bytes from 00120000
-A> run cat.bin test.txt
+A> cat.bin test.txt
 ```
 
 ### The system call interface
@@ -694,12 +716,11 @@ UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes
 
 ### Status: working
 
-Verified on hardware: the shell, `dir`, `type`, `free`, `bye`, `l` (driven by the host tool),
-`go` with arguments, and the system calls `DOS_PUTC`, `DOS_PUTS`, `DOS_GETS`, `DOS_OPEN`,
-`DOS_READ`, `DOS_CLOSE`, `DOS_SIZE` and `DOS_ARGS`. Since writing: `save`, `copy`, `ren`, `del`
-and `md`, and `DOS_WRITE`, `DOS_SEEK`, `DOS_DELETE`, `DOS_RENAME` and `DOS_MKDIR`. All of it is
-under test: the `dos` suite holds the system calls to their contract from inside a program
-(94 checks), and the `shell` suite types at the shell from the host (27).
+Verified on hardware, and under test: every shell command above, and all fourteen system calls.
+The `dos` suite holds the system calls to their contract from inside a program (94 checks), and
+the `shell` suite types at the shell from the host (39 checks): each command, its errors in
+Linux's words, a program run by its path, `l` then `save` then run, and a file a program leaves
+open.
 
 ```
 A> go test.txt
