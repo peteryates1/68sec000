@@ -62,6 +62,8 @@ def shell_suite(fd, timeout):
         cmd(f"rm {D}/{p}")
     cmd(f"rmdir {D}/sub")
     cmd(f"rmdir {D}")
+    P = "shwcat.bin"                      # the suite's own name for a program in /bin
+    cmd(f"rm {P} bin/{P}")
 
     def quiet(out):
         return out.strip() == ""
@@ -84,6 +86,25 @@ def shell_suite(fd, timeout):
     check("Test file" in out and "done" in out, "... and as ./path", out)
     out = cmd("nosuch.bin");          check("nosuch.bin: command not found" in out,
                                             "a name that is neither built in nor a file", out)
+
+    # /bin is the whole of PATH: a bare name is looked for there and nowhere else, and anything
+    # with a slash is a path. Both copies are cat.bin, so a wrong lookup runs the wrong copy of a
+    # real program -- and fails a check -- rather than executing something that is not code.
+    cmd(f"cp {D}/cat.bin {P}")
+    out = cmd(f"{P} test.txt");       check(f"{P}: command not found" in out,
+                                            "a bare name is not looked for at the root", out)
+    out = cmd(f"./{P} test.txt");     check("Test file" in out and "done" in out,
+                                            "./name runs the one at the root", out)
+    out = cmd("./nosuch.bin");        check("./nosuch.bin: No such file or directory" in out,
+                                            "a path that is not there", out)
+    cmd(f"rm {P}")
+    made_bin = quiet(cmd("mkdir bin"))
+    out = cmd(f"cp {D}/cat.bin bin/{P}"); check(quiet(out), "cp into /bin", out)
+    out = cmd(f"{P} test.txt");       check("Test file" in out and "done" in out,
+                                            "a bare name runs the program in /bin", out)
+    cmd(f"rm bin/{P}")
+    if made_bin:
+        cmd("rmdir bin")
 
     out = cmd(f"cp test.txt {D}/t2.txt");  check(quiet(out), "cp", out)
     out = cmd(f"cat {D}/t2.txt");          check("Test file" in out, "cat the copy", out)

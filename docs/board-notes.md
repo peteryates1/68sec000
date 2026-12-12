@@ -1366,7 +1366,7 @@ and `reads` -- fill 64KB, then only read it in five bus patterns and eight data 
 what changed. `reads` is the one that found the SRAM corrupting itself; see the section on that
 below. Then `dos`, the system-call layer tested from inside a DOS program -- see "DOS_READ,
 closed" at the end -- and, with writing, `fatw` and `shell` (see "Writing to the card"). Every
-suite passes: 9 suites, 247 checks, 0 failed. The two
+suite passes: 9 suites, 252 checks, 0 failed. The two
 soaks take minutes, so `runtests.py` allows them 600s and 900s against 180s for the rest. A suite
 that crashes into the monitor is reported as soon as the ROM prints the exception, not after its
 timeout.
@@ -1740,7 +1740,7 @@ used it:
 | SD block writes | `sd`, +15 checks | a write lands where it was sent, reads back exactly with a valid CRC (34 writes), touches neither neighbour, and fails cleanly past the end of the card |
 | FatFs writing | `fatw`, 52 checks | create, 40,000 bytes in odd-sized writes, overwrite, append, truncate, a long mixed-case name, rename, the lock rules, a remount, a 20-file soak -- and every cluster back afterwards |
 | system calls | `dos`, +44 checks | every open mode, `DOS_WRITE` across the staging buffer, seek, the in-use rules, rename and delete, the new error codes, registers preserved, a 50-file soak |
-| the shell | `shell`, 39 checks | typed at from the host: `mkdir`, `ls`, `df`, `l` then `save` then run, `cp` (into a directory, and onto itself), `mv` (into a directory, and not over a file), `rm` and `rmdir` and each refusing the other's kind, quoted names, a file a program leaves open, and the error wording |
+| the shell | `shell`, 44 checks | typed at from the host: `mkdir`, `ls`, `df`, `l` then `save` then run, a bare name from `/bin` and never from the root, `cp` (into a directory, and onto itself), `mv` (into a directory, and not over a file), `rm` and `rmdir` and each refusing the other's kind, quoted names, a file a program leaves open, and the error wording |
 
 Full gate after a cold reconfigure: 9 suites, 235 checks, 0 failed (514s). The shell's commands
 were renamed to Linux's afterwards (`ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `df`, `exit`,
@@ -1748,6 +1748,11 @@ and a program run by naming it); the `shell` suite grew to 39 checks with them, 
 then stood at 9 suites, 247 checks, 0 failed (521s). The tools that leave the DOS for
 the monitor send `exit` and then `bye`, so a card still holding an older DOS as its boot image
 is not a dead end.
+
+Then programs went onto the card in `/bin` (`sbt installApps`, written by the board through `l`
+and `save`), and the shell took `/bin` as its PATH: a bare name is looked for there and only
+there, and a program at the root is `./name`, as on Linux. Five more `shell` checks (44), and the
+gate from a cold start of the installed DOS: 9 suites, 252 checks, 0 failed (523s).
 
 ### The compiler had to be stopped from merging stores
 

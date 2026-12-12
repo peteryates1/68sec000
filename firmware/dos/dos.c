@@ -338,27 +338,46 @@ static void cmd_cp(char *from)
         err("cp", dest, fr);
 }
 
-/* Anything that is not a built-in is a program: its path, then its arguments, as a Linux shell
- * takes them. A leading "./" is accepted and dropped -- there is no current directory, so every
- * path starts at the root anyway. The program is loaded at $120000 and CALLED rather than jumped
- * to, so an `rts` comes back here -- the contract the ROM monitor's G uses as well. */
-static void run_program(const char *path, const char *args)
+/* Anything that is not a built-in is a program, then its arguments, as a Linux shell takes them,
+ * with /bin standing in for the whole of PATH. A bare name is looked for in /bin and nowhere else;
+ * a name with a slash in it is a path, run as given -- so a program at the root is ./name, as on
+ * Linux, and a stray file at the root can never stand in for one in /bin. The "./" itself is
+ * dropped because there is no current directory: every path starts at the root.
+ * The program is loaded at $120000 and CALLED rather than jumped to, so an `rts` comes back here
+ * -- the contract the ROM monitor's G uses as well. */
+static void run_program(const char *name, const char *args)
 {
+    const char *path = name, *p;
+    int bare = 1;
     FRESULT fr;
     UINT n;
 
-    if (path[0] == '.' && path[1] == '/')
+    for (p = name; *p; p++)
+        if (*p == '/')
+            bare = 0;
+    if (bare) {
+        char *d = target;
+        for (p = "bin/"; *p; )
+            *d++ = *p++;
+        for (p = name; *p && d < target + sizeof target - 1; )
+            *d++ = *p++;
+        *d = 0;
+        path = target;
+    } else if (path[0] == '.' && path[1] == '/') {
         path += 2;
+    }
     fr = f_open(&fil, path, FA_READ);
     if (fr == FR_NO_FILE || fr == FR_NO_PATH || fr == FR_INVALID_NAME) {
-        say(path, 0, is_dir(path, 0) == 1 ? "Is a directory" : "command not found");
+        if (bare)                       say(name, 0, "command not found");
+        else if (is_dir(path, 0) == 1)  say(name, 0, "Is a directory");
+        else                            say(name, 0, "No such file or directory");
         return;
     }
-    if (fr != FR_OK) { err(path, 0, fr); return; }
+    if (fr != FR_OK) { err(name, 0, fr); return; }
     fr = f_read(&fil, (void *)DOS_PROG_BASE, (UINT)DOS_PROG_MAX, &n);
     f_close(&fil);
-    if (fr != FR_OK) { err(path, 0, fr); return; }
-    if (!n) { say(path, 0, "empty file"); return; }
+    if (fr != FR_OK) { err(name, 0, fr); return; }
+    if (!n) { say(name, 0, "empty file"); return; }
 
     dos_set_args(args);
     ((void (*)(void))DOS_PROG_BASE)();
@@ -508,7 +527,7 @@ static void cmd_help(void)
              "  rmdir <dir>...          remove empty directories\n"
              "  df                      card size and free space\n"
              "  free                    memory map\n"
-             "  <program> [args]        load a program from the card at $120000 and run it\n"
+             "  <program> [args]        run a program: a bare name from /bin, or a path\n"
              "  l <addr> <len>          take a raw image over the serial line\n"
              "  go [addr] [args]        call a program already in memory (default $120000)\n"
              "  save <file> [addr len]  write memory to a file (default: what l took)\n"

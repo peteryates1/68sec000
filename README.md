@@ -63,7 +63,7 @@ and deleted, and directories made and removed, from programs (six more system ca
 the shell (`save`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`). A program that arrives over the serial
 line can now go onto the card from the board itself: `l` it, `save` it, run it. Each layer has its own
 suite -- SD block writes, FatFs writing, the system calls, the shell -- and the full set is
-9 suites, 247 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
+9 suites, 252 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
 
 Monitor commands:
 
@@ -614,14 +614,14 @@ own before they load anything -- `tools/m68kload.py` would otherwise be loading 
 it ran -- so `sbt installDos` works from either prompt.
 
 `sbt installApps` puts the programs that run under the DOS on the card, in `/bin`, so they can be
-run straight from the prompt after a power-on:
+run straight from the prompt after a power-on, by name:
 
 ```
 A> ls bin
        809  cat.bin
      10140  t_dos.bin
-A> bin/cat.bin test.txt
-A> bin/t_dos.bin test.txt          (the dos suite: ends RESULT dos pass=94 fail=0, in 28s)
+A> cat.bin test.txt
+A> t_dos.bin test.txt              (the dos suite: ends RESULT dos pass=94 fail=0, in 28s)
 ```
 
 The board writes them itself: `tools/dosput.py` sends each file with `l` and writes it with
@@ -660,7 +660,7 @@ The commands take Linux's names and, as far as a single-user FAT card allows, Li
 | `rmdir <dir>...` | remove empty directories |
 | `df` | the card's size and free space |
 | `free` | the memory map |
-| `<program> [args]` | anything else is a program on the card: loaded at `$120000` and called; `./` is optional |
+| `<program> [args]` | anything else is a program on the card, loaded at `$120000` and called: a bare name is looked for in `/bin` and only there, as if `PATH` were `/bin`; a name with a `/` is a path, so a program at the root runs as `./name` |
 | `l <addr> <len>` | take a raw image over the serial line |
 | `go [addr] [args]` | call a program already in memory |
 | `save <file> [<addr> <len>]` | write memory to a file; with no address, the last image `l` took |
@@ -688,8 +688,10 @@ program gets onto the card without a PC:
 A> l 120000 324          (tools/m68kload.py sends cat.bin)
 A> save cat.bin
 saved 804 bytes from 00120000
-A> cat.bin test.txt
+A> ./cat.bin test.txt
 ```
+
+-- or `save bin/cat.bin`, and then plain `cat.bin test.txt`.
 
 ### The system call interface
 
@@ -734,9 +736,9 @@ UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes
 
 Verified on hardware, and under test: every shell command above, and all fourteen system calls.
 The `dos` suite holds the system calls to their contract from inside a program (94 checks), and
-the `shell` suite types at the shell from the host (39 checks): each command, its errors in
-Linux's words, a program run by its path, `l` then `save` then run, and a file a program leaves
-open.
+the `shell` suite types at the shell from the host (44 checks): each command, its errors in
+Linux's words, a program run by its bare name from `/bin` and by its path (and a bare name *not*
+found at the root), `l` then `save` then run, and a file a program leaves open.
 
 ```
 A> go test.txt
