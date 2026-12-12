@@ -65,6 +65,13 @@ line can now go onto the card from the board itself: `l` it, `save` it, run it. 
 suite -- SD block writes, FatFs writing, the system calls, the shell -- and the full set is
 9 suites, 252 checks, 0 failed. See "Writing to the card" in `docs/board-notes.md`.
 
+**The board compiles C.** A program can now be relocatable, in the Atari ST's executable format,
+and Sozobon C -- compiler, optimiser, assembler and linker -- runs on the board from `/bin` and
+builds programs that run, each tool's output byte for byte what a host build of it makes. A new
+suite, `ported`, holds the loader, the C library programs are ported on, and the four tools to
+that: 10 suites, 334 checks, 0 failed (631s). See "Relocatable programs" and "A C compiler on the
+board" below.
+
 Monitor commands:
 
 | command | does |
@@ -620,9 +627,19 @@ run straight from the prompt after a power-on, by name:
 A> ls bin
        809  cat.bin
      10140  t_dos.bin
+     12847  libctest
+     14049  fptest
+      9240  cmp
+     74906  hcc
+     29617  top
+     31285  jas
+     19921  ld
 A> cat.bin test.txt
 A> t_dos.bin test.txt              (the dos suite: ends RESULT dos pass=94 fail=0, in 28s)
+A> hcc hello.c                     (Sozobon C -- see "A C compiler on the board")
 ```
+
+The ones without an extension are relocatable programs (below); the `.bin` ones are raw images.
 
 The board writes them itself: `tools/dosput.py` sends each file with `l` and writes it with
 `save`, then checks the sizes `ls` reports, so the card never needs a PC. Any file can go on the
@@ -643,7 +660,7 @@ sd0         FAT32       29799      0      29799    0%  /
 A> free
   $000000  vector table, 256 bytes, write-protected
   $101000  this DOS
-  $120000  programs, 256KB
+  $120000  programs: 256KB raw, or 376KB relocatable
   $17F000  monitor variables; stack grows down from $180000
 ```
 
@@ -660,7 +677,7 @@ The commands take Linux's names and, as far as a single-user FAT card allows, Li
 | `rmdir <dir>...` | remove empty directories |
 | `df` | the card's size and free space |
 | `free` | the memory map |
-| `<program> [args]` | anything else is a program on the card, loaded at `$120000` and called: a bare name is looked for in `/bin` and only there, as if `PATH` were `/bin`; a name with a `/` is a path, so a program at the root runs as `./name` |
+| `<program> [args]` | anything else is a program on the card, loaded and called -- relocatable or a raw image at `$120000`, told apart by its first word: a bare name is looked for in `/bin` and only there, as if `PATH` were `/bin`; a name with a `/` is a path, so a program at the root runs as `./name` |
 | `l <addr> <len>` | take a raw image over the serial line |
 | `go [addr] [args]` | call a program already in memory |
 | `save <file> [<addr> <len>]` | write memory to a file; with no address, the last image `l` took |
@@ -720,6 +737,7 @@ assembly.
 | 11 | `DOS_DELETE` | `a0` = path, a file or an empty directory | 0 |
 | 12 | `DOS_RENAME` | `a0` = old path, `d1` = new path | 0 |
 | 13 | `DOS_MKDIR` | `a0` = path | 0 |
+| 14 | `DOS_EXIT` | `d1` = exit status | does not return: back to the shell, from any depth |
 
 Modes for `DOS_OPEN` are ORed: 0 is read-only, which is what every program written before writing
 existed passes; `DOS_O_WRITE` (the file must exist), `DOS_O_CREATE`, `DOS_O_TRUNC` and
@@ -732,9 +750,54 @@ whatever a program leaves open when it returns.
 `firmware/dosapps/cat.c` is a program for it, and the point is what it does **not** contain: no
 UART register, no FatFs, no SPI, no knowledge of where anything lives. 804 bytes.
 
+### Relocatable programs
+
+A program on the card can be **relocatable**, so that it can be loaded anywhere rather than linked
+to `$120000`. The format is the Atari ST's: GEMDOS executables, the `.prg`/`.ttp`/`.tos` files.
+It is a good match for this board -- same CPU, same byte order, a flat address space and no MMU
+-- and it is tiny: a 28-byte header (`$601A`, then the text, data, bss and symbol table sizes),
+the text and data, and a fixup list that names every longword holding an address. It is also
+exactly what Sozobon's linker writes (below), so the compiler's own output runs unchanged.
+
+The shell tells the two kinds apart by the first word, as Linux tells an ELF file from a script,
+and loads a relocatable one as TOS did:
+
+```
+$120000  basepage: 256 bytes, GEMDOS's layout -- where everything is, and the command line
+$120100  text      the entry point, called with the basepage's address at 4(%sp)
+         data
+         bss       cleared
+   ...   the program's to use, for a heap and a stack of its own
+$17E000  p_hitpa
+```
+
+Each fixup adds the text's address to a longword; one outside the program, an odd one, a list
+with no end, or a program that does not fit is refused with the reason (`Exec format error (an
+odd fixup)`, `Cannot allocate memory`) instead of being run. Only the format and the basepage come
+from the Atari: the system calls are this DOS's, through `TRAP #1`, not GEMDOS's, so a program
+built for TOS cannot run here unchanged.
+
+Either kind is called through `dos_run`, which saves the DOS's registers and stack pointer first.
+A program may therefore leave by `rts`, or by `DOS_EXIT` from any depth -- the stack it abandons
+does not matter -- and what it leaves in `%d0` is its exit status.
+
+GCC programs become relocatable with `tools/elf2prg.py`: link at 0 with `--emit-relocs`, and every
+32-bit absolute relocation against a symbol inside the program becomes a fixup (16- and 8-bit
+ones are an error; absolute symbols are left alone). Checked the hard way: each program the build
+makes, relocated to `$120100` in Python, is byte for byte the same objects linked at `$120100`.
+
+**`firmware/libc`** is a C library for programs ported to the DOS: stdio over the system calls
+(files buffered 512 bytes at a time, the console unbuffered with CR LF), a heap, strings, ctype,
+printf and a small scanf, Unix file descriptors (`open`, `read`, `write`, `lseek`, `close`),
+`setjmp`/`longjmp`, and software floating point from GCC's own m68k sources, built for a plain
+68000 -- Debian's `libgcc` has the same routines built for the 68020. `crt0.S` takes the top 32KB
+of the program's memory as its stack (the DOS's, under `$180000`, is less than 4KB) and the rest
+as the heap. `libctest` (23 checks, including that the program was relocated) and `fptest` (15
+cases, bit for bit against IEEE) run on the board; `cmp` is the first utility built on it.
+
 ### Status: working
 
-Verified on hardware, and under test: every shell command above, and all fourteen system calls.
+Verified on hardware, and under test: every shell command above, and all fifteen system calls.
 The `dos` suite holds the system calls to their contract from inside a program (94 checks), and
 the `shell` suite types at the shell from the host (44 checks): each command, its errors in
 Linux's words, a program run by its bare name from `/bin` and by its path (and a bare name *not*
@@ -762,6 +825,35 @@ under Status. The `dos` test suite (`tools/runtests.py dos`) exercises the whole
 interface from inside a program. On one bitstream, with only the strobe switch changing, it
 fails every run with the SRAM's original strobes and passes every run with the fix. See
 "DOS_READ, closed" in `docs/board-notes.md`.
+
+## A C compiler on the board
+
+**Sozobon C 2.0** -- `hcc` the compiler, `top` the optimiser, `jas` the assembler and `ld` the
+linker, K&R C written for the Atari ST and released as freeware in 1991 -- runs on the board, from
+`/bin`, and builds programs that run:
+
+```
+A> hcc rt/hello.c                                 3.7s
+A> top rt/hello.s rt/hello2.s                     2.0s
+A> jas -o rt/hello.o rt/hello2.s                  2.3s
+A> jas -o rt/crt0.o rt/crt0.s                     2.3s
+A> jas -o rt/dos.o rt/dos.s                       2.0s
+A> ld -o rt/hello rt/crt0.o rt/hello.o rt/dos.o   1.8s
+A> rt/hello
+hello from hcc, top, jas and ld
+```
+
+`firmware/sozobon` holds the sources, imported verbatim and then changed only where the board
+needed it, each change marked as the licence asks (see its `README.md`). They are cross-built with
+GCC on `firmware/libc`. Each tool's output on the board is byte for byte what a host build of the
+same tool makes of the same input: the `ported` suite checks it, with the host's outputs checked
+in under `firmware/sozobon/tests/expected`. Compiling `hcc`'s own seventeen sources on the board
+took 20 to 35 seconds each, with at most 82KB of heap and 1.7KB of stack.
+
+Not there yet: a C library for the programs `hcc` makes (its `int` is 16 bits, so it cannot share
+`firmware/libc`), its floating point (Motorola's FFP format), and a `cc` that runs the four passes
+itself. `firmware/hcclib` has the first two files of that library: `crt0.s` and the system call
+stub `dos.s`. See "Sozobon C on the board" in `docs/board-notes.md`.
 
 ## Tasks
 

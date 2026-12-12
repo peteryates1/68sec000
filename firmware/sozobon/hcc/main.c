@@ -1,3 +1,8 @@
+/*
+ * MODIFIED for the 68sec000 board -- not the Sozobon original: optnl() is declared static before
+ * its first use, below the includes. GCC rejects a static definition that follows an implicit
+ * (extern) declaration; hcc itself accepts either.
+ */
 /* Copyright (c) 1988,1989,1991 by Sozobon, Limited.  Author: Johann Ruegg
  *
  * Permission is granted to anyone to use this software for any purpose
@@ -24,6 +29,7 @@ int oflags[26];
 int xflags[26];
 int pflag = 0;			/* enable profiling */
 static int anydebug;
+static optnl();		/* 68sec000: declared before use, for GCC */
 #define debug oflags['z'-'a']
 
 FILE *input;

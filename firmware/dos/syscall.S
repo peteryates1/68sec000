@@ -22,3 +22,38 @@ trap1_entry:
         addq.l  #4, %sp
         movem.l (%sp)+, %d0-%d7/%a0-%a6
         rte
+
+| long dos_run(void *entry, void *arg)
+|
+| Call a loaded program, and come back however it ends: by returning, or by DOS_EXIT from any
+| depth. The program finds `arg` at 4(%sp) -- a relocatable program's basepage -- and what it
+| leaves in %d0 is the result. Every other register is the DOS's again afterwards, and %sp is
+| restored from run_sp, so a program need preserve nothing and may leave from anywhere.
+| run_sp is pushed first so that a run inside a run unwinds to the right one.
+        .globl  dos_run
+dos_run:
+        movem.l %d2-%d7/%a2-%a6, -(%sp)     | 44 bytes: entry is now at 48(%sp), arg at 52
+        move.l  run_sp, -(%sp)              | entry 52, arg 56
+        move.l  %sp, run_sp
+        move.l  56(%sp), -(%sp)             | arg; entry 56
+        move.l  56(%sp), %a0
+        jsr     (%a0)
+run_back:
+        move.l  run_sp, %sp
+        move.l  (%sp)+, run_sp
+        movem.l (%sp)+, %d2-%d7/%a2-%a6
+        rts
+
+| void dos_run_exit(long status) -- DOS_EXIT. Called from the dispatcher, inside the trap: the
+| trap frame, the dispatcher's frame and the whole of the program's stack are abandoned together.
+| The CPU is in supervisor mode throughout and the trap left the interrupt mask alone, so nothing
+| the RTE would have restored is lost.
+        .globl  dos_run_exit
+dos_run_exit:
+        move.l  4(%sp), %d0
+        bra     run_back
+
+        .bss
+        .globl  run_sp
+        .align  2
+run_sp: .space  4

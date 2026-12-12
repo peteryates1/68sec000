@@ -1,3 +1,8 @@
+/*
+ * MODIFIED for the 68sec000 board -- not the Sozobon original: peep1() is declared static before peep() declares it inside itself.
+ * GCC, which builds this for the board, rejects a static definition that follows a non-static
+ * declaration; Sozobon's own compiler accepted it.
+ */
 /* Copyright (c) 1988,1991 by Sozobon, Limited.  Author: Tony Andrews
  *
  * Permission is granted to anyone to use this software for any purpose
@@ -14,6 +19,8 @@
  */
 
 #include "top.h"
+
+static bool peep1();	/* 68sec000: declared before use, for GCC */
 
 
 void

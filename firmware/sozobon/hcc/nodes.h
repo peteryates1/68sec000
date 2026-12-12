@@ -1,3 +1,11 @@
+/*
+ * MODIFIED for the 68sec000 board -- not the Sozobon original. A node keeps a floating-point
+ * constant as a 4-byte float, not a double (vfval and gfval below). The enode and gnode views of
+ * a NODE overlay each other and were laid out for Sozobon itself, whose double is 4 bytes; built
+ * with an 8-byte double, the second half of e_fval lies under g_betw, so a constant loses its low
+ * word (big-endian) or its exponent (little-endian) when the node changes view. The value is
+ * narrowed to 24-bit FFP in the end either way, so a float loses nothing.
+ */
 /* Copyright (c) 1988,1991 by Sozobon, Limited.  Author: Johann Ruegg
  *
  * Permission is granted to anyone to use this software for any purpose
@@ -44,7 +52,7 @@ struct enode {
 	union {
 		long	vival;
 		long	voffs;
-		double	vfval;
+		float	vfval;	/* 68sec000: was double -- see the note at the top */
 	} vu;
 #ifndef NOFIELDS
 	unsigned	fldw:6, fldof:6;	/* use fields just so
@@ -94,7 +102,7 @@ struct gnode {
 	char	*betwc;		/* code for between L and R */
 	union {
 		long	goffs;		/* offsets for OREG, ONAME */
-		double	gfval;		/* value of FCON */
+		float	gfval;		/* value of FCON; 68sec000: was double */
 	} gu;
 	long	bsize;		/* AGREG size or misc. */
 	struct {

@@ -24,7 +24,8 @@
 #define DOS_DELETE  11  /* a0   = path: a file, or an empty directory -> d0 = 0           */
 #define DOS_RENAME  12  /* a0   = old path, d1 = new path (a pointer) -> d0 = 0           */
 #define DOS_MKDIR   13  /* a0   = path                    -> d0 = 0                       */
-#define DOS_NCALLS  14
+#define DOS_EXIT    14  /* d1   = exit status: back to the shell from any depth; no return */
+#define DOS_NCALLS  15
 
 /* Every call returns a negative DOS_E* on failure. */
 
@@ -56,9 +57,43 @@
 #define DOS_ENOSPC     (-7L)  /* the card is full: nothing could be written               */
 #define DOS_EMFILE     (-8L)  /* all DOS_NFILES handles are in use                        */
 
-/* Where the shell loads a program to run it, and where programs must therefore link. A fixed address rather
- * than a relocation table: see the README. */
+/* Where the shell loads a raw program image to run it, and where such programs must link. */
 #define DOS_PROG_BASE 0x120000UL
 #define DOS_PROG_MAX  0x040000UL   /* 256KB, and $160000 is still well below the DOS's stack */
+
+/* A relocatable program is an Atari ST (GEMDOS) executable -- the format Sozobon's ld writes, and
+ * tools/elf2prg.py makes from a GCC link. The shell tells the two kinds apart by the first word,
+ * $601A, and loads a relocatable one as TOS did: a 256-byte basepage at the bottom of the program
+ * area, the text after it, then the data, then the bss, cleared. Every longword the fixup list
+ * names has the text's address added to it. The program is called at its first byte with the
+ * basepage's address at 4(%sp), so a C entry point gets it as its argument, and what it returns in
+ * %d0 is its exit status. Everything from the end of its bss up to p_hitpa is its to use, for a
+ * heap and a stack of its own -- the DOS's stack below $180000 is under 4KB.
+ *
+ * Only the format and the basepage come from the Atari. The system calls are this DOS's, through
+ * TRAP #1 as above, not GEMDOS's -- a program built for TOS cannot run here unchanged. */
+#define DOS_PRG_MAGIC 0x601A
+#define DOS_PRG_HDR   28           /* magic, text, data, bss, symbols, reserved, flags, absflag */
+#define DOS_TPA_BASE  0x120000UL   /* where the basepage goes                                   */
+#define DOS_TPA_END   0x17E000UL   /* p_hitpa: the first byte a program may not use              */
+
+#ifndef __ASSEMBLER__
+struct dos_basepage {              /* GEMDOS's BASEPAGE, at the same offsets                    */
+    unsigned long p_lowtpa;        /* $00  this basepage                                        */
+    unsigned long p_hitpa;         /* $04  the end of the program's memory, exclusive            */
+    unsigned long p_tbase;         /* $08  text: the entry point                                */
+    unsigned long p_tlen;          /* $0C                                                       */
+    unsigned long p_dbase;         /* $10  data, straight after the text                         */
+    unsigned long p_dlen;          /* $14                                                       */
+    unsigned long p_bbase;         /* $18  bss, straight after the data, cleared                 */
+    unsigned long p_blen;          /* $1C                                                       */
+    unsigned long p_dta;           /* $20  unused, 0                                            */
+    unsigned long p_parent;        /* $24  0                                                    */
+    unsigned long p_reserved;      /* $28                                                       */
+    unsigned long p_env;           /* $2C  0: there is no environment                           */
+    char          p_undef[80];     /* $30                                                       */
+    char          p_cmdlin[128];   /* $80  length byte, then the arguments as DOS_ARGS gives    */
+};                                 /*      them, NUL-terminated (cut to 126 characters)          */
+#endif
 
 #endif

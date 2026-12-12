@@ -10,6 +10,8 @@
 #include "lib/fatfs/ff.h"
 
 extern void trap1_entry(void);   /* syscall.S */
+extern void dos_run_exit(long status) __attribute__((noreturn));
+extern unsigned long run_sp;     /* non-zero while dos_run has a program running */
 extern void con_puts(const char *s);
 
 #define R_D0 0
@@ -244,6 +246,10 @@ void dos_syscall(unsigned long *regs)
     case DOS_ARGS:
         regs[R_A0] = (unsigned long)prog_args;   /* for assembly callers */
         r = (long)prog_args;                     /* and in d0, so C can use the return value */
+        break;
+    case DOS_EXIT:
+        if (run_sp)                              /* else the DOS itself called it: refuse */
+            dos_run_exit((long)regs[R_D1]);
         break;
     default:
         break;

@@ -1,3 +1,9 @@
+/*
+ * MODIFIED for the 68sec000 board -- not the Sozobon original: every static function is declared
+ * at file scope before it is used, and ck_aliases() no longer declares ck_aref() static inside itself.
+ * GCC, which builds this for the board, rejects a static definition that follows a non-static
+ * declaration, and a static function declaration inside a block; Sozobon's own compiler accepted it.
+ */
 /* Copyright (c) 1989,1991 by Sozobon, Limited.  Author: Tony Andrews
  *
  * Permission is granted to anyone to use this software for any purpose
@@ -49,6 +55,14 @@
  */
 
 #include "top.h"
+
+/* 68sec000: every static function, declared before use, for GCC */
+static void lcheck(), ckref(), lassign(), ck_aliases(), sort_table(), do_sort(), lrewrite();
+static void fixmove(), addmovem(), addinits(), fixref();
+static bool ck_aref(), overlaps();
+static INST *findlnk();
+static int stomask(), dorspec();
+static char *masktos();
 
 #define	MAXLOCALS	100
 
@@ -318,7 +332,6 @@ lassign()
 static void
 ck_aliases()
 {
-	static	bool	ck_aref();
 	register int	i;
 	register int	s;
 	register long	d;

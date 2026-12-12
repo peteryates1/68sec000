@@ -29,7 +29,9 @@
 //   sbt runDos                    build the DOS, load it at $101000 and start it
 //   sbt installDos                build it and write it to the card as the boot image
 //   sbt dosApp                    build firmware/dosapps/cat.c, a program for the DOS
-//   sbt installApps               put the DOS programs (cat.bin, t_dos.bin) on the card in /bin
+//   sbt portedApps                build the relocatable programs: libctest, fptest, cmp, and
+//                                 Sozobon's hcc, top, jas and ld
+//   sbt installApps               put the DOS programs on the card in /bin
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -112,6 +114,8 @@ lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operati
 lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
 lazy val test68k   = taskKey[Unit]("build and run the on-board test suites on the board")
 lazy val dosApp = taskKey[File]("build firmware/dosapps/cat.c into a DOS program")
+lazy val libcRuntime = taskKey[Seq[File]]("build firmware/libc: startup, C library and soft float")
+lazy val portedApps = taskKey[Seq[File]]("build the relocatable programs, into target/m68k/bin")
 lazy val generateM68kGlue = taskKey[Unit]("generate Verilog for the glue (bakes in the boot ROM)")
 lazy val fitM68kGlue = taskKey[Unit]("full Quartus compile of the glue")
 lazy val programM68kGlue = taskKey[Unit]("configure the FPGA with the glue over JTAG")
@@ -468,7 +472,8 @@ installApps := {
   val log  = streams.value.log
   dosApp.value
   tests68k.value
-  val progs = Seq(base / "firmware" / "dosapps" / "cat.bin", base / "firmware" / "tests" / "t_dos.bin")
+  val progs = Seq(base / "firmware" / "dosapps" / "cat.bin",
+                  base / "firmware" / "tests" / "t_dos.bin") ++ portedApps.value
   val cmd = Seq("python3", "-I", "-B", (base / "tools" / "dosput.py").getAbsolutePath) ++
             progs.map(_.getAbsolutePath)
   log.info(cmd.mkString(" "))
@@ -546,6 +551,125 @@ dosApp := {
   buildM68kC(base, base / "firmware" / "dosapps", m68kPrefix.value, Seq("-I../dos"),
              Seq("../dos/cstart.S", "dosabi.S"), Seq("cat", "../dos/minilibc"),
              "app.ld", "cat", streams.value.log)
+}
+
+// Programs ported to the DOS, on firmware/libc. Unlike the DOS's own programs they are relocatable
+// (firmware/dos/dosabi.h): linked at 0 with --emit-relocs, then made into Atari-format executables
+// by tools/elf2prg.py. The DOS places them and gives them the rest of memory for a heap and a stack.
+// Everything goes under target/m68k, so the imported Sozobon sources stay as they are; the finished
+// programs land in target/m68k/bin, without an extension, which is what they are called in /bin.
+def m68kRun(dir: File, log: Logger)(cmd: Seq[String]): Unit = {
+  val rc = Process(cmd, dir) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"${cmd.head} failed (exit $rc)")
+}
+
+libcRuntime := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  val pfx  = m68kPrefix.value
+  val src  = base / "firmware" / "libc"
+  val out  = base / "target" / "m68k" / "libc"
+  IO.createDirectory(out)
+  val run = m68kRun(out, log) _
+  val cflags = portedCFlags(base, pfx) :+ "-Wall"
+  run(Seq(pfx + "gcc") ++ cflags ++ Seq("-c", (src / "libc.c").toString, "-o", "libc.o"))
+  run(Seq(pfx + "gcc") ++ cflags ++ Seq("-c", (base / "firmware" / "dos" / "m68kdiv.c").toString,
+                                         "-o", "m68kdiv.o"))
+  run(Seq(pfx + "as", "-m68000", "-o", "crt0.o", (src / "crt0.S").toString))
+  run(Seq(pfx + "as", "-m68000", "-o", "setjmp.o", (src / "setjmp.S").toString))
+  run(Seq(pfx + "as", "-m68000", "-o", "dosabi.o", (base / "firmware" / "dosapps" / "dosabi.S").toString))
+  // Software floating point from GCC's own m68k sources, built for a plain 68000: Debian's libgcc
+  // has the same routines built for the 68020 (bsr.l, and FPU instructions in the conversions),
+  // which check68000.py rejects. lb1sf68.S holds the arithmetic, the comparisons and __mulsi3, one
+  // L_ section at a time; fpgnulib.c the conversions between int, float and double.
+  val sf = Seq("floatex", "mulsi3", "double", "float", "eqdf2", "nedf2", "gtdf2", "gedf2", "ltdf2",
+               "ledf2", "eqsf2", "nesf2", "gtsf2", "gesf2", "ltsf2", "lesf2")
+  sf.foreach(l => run(Seq(pfx + "gcc", "-m68000", "-msoft-float", s"-DL_$l", "-c",
+                          (src / "softfp" / "lb1sf68.S").toString, "-o", s"sf_$l.o")))
+  run(Seq(pfx + "gcc") ++ m68kCFlags ++ Seq("-msoft-float", "-c",
+          (src / "softfp" / "fpgnulib.c").toString, "-o", "sf_fpgnulib.o"))
+  IO.delete(out / "libsoftfp.a")
+  run(Seq(pfx + "ar", "rcs", "libsoftfp.a") ++ (sf.map(l => s"sf_$l.o") :+ "sf_fpgnulib.o"))
+  Seq(out / "crt0.o", out / "libc.o", out / "setjmp.o", out / "dosabi.o", out / "m68kdiv.o",
+      out / "libsoftfp.a")
+}
+
+// Ported code sees firmware/libc/include and GCC's own headers (stdarg.h and the like), and nothing
+// else: -nostdinc keeps the cross compiler's glibc headers out, so a header the library does not
+// provide is an error at compile time rather than a declaration of something that is not there.
+def portedCFlags(base: File, pfx: String): Seq[String] = {
+  val gccInc = Process(Seq(pfx + "gcc", "-print-file-name=include")).!!.trim
+  m68kCFlags ++ Seq("-nostdinc", "-isystem", gccInc, "-I" + (base / "firmware" / "libc" / "include"),
+                    "-I" + (base / "firmware" / "dos"))
+}
+
+// Compile `srcs` into `out` and link a relocatable program, bin/<stem>.
+def buildPorted(base: File, out: File, pfx: String, runtime: Seq[File], cflags: Seq[String],
+                srcs: Seq[File], stem: String, log: Logger): File = {
+  IO.createDirectory(out)
+  val run = m68kRun(out, log) _
+  val objs = srcs.map { s =>
+    val o = out / (s.base + ".o")
+    run(Seq(pfx + "gcc") ++ cflags ++ Seq("-c", s.toString, "-o", o.toString))
+    o.toString
+  }
+  val elf = out / s"$stem.elf"
+  val bin = base / "target" / "m68k" / "bin" / stem
+  IO.createDirectory(bin.getParentFile)
+  run(Seq(pfx + "gcc", "-m68000", "-nostdlib", "-Wl,-q", "-Wl,--no-warn-rwx-segments",
+          "-T", (base / "firmware" / "libc" / "prog.ld").toString, "-o", elf.toString,
+          runtime.head.toString) ++ objs ++ runtime.tail.map(_.toString))
+  run(Seq("python3", "-I", "-B", (base / "tools" / "check68000.py").toString, pfx + "objdump",
+          elf.toString))
+  run(Seq("python3", "-I", "-B", (base / "tools" / "elf2prg.py").toString, elf.toString,
+          bin.toString))
+  bin
+}
+
+portedApps := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  val pfx  = m68kPrefix.value
+  val rt   = libcRuntime.value
+  val m    = base / "target" / "m68k"
+  val libc = base / "firmware" / "libc"
+  val sozo = base / "firmware" / "sozobon"
+  val cflags = portedCFlags(base, pfx)
+  val tests = Seq("libctest", "fptest").map(t =>
+    buildPorted(base, m / t, pfx, rt, cflags :+ "-Wall", Seq(libc / s"$t.c"), t, log))
+  // Small Linux-style utilities, one source file each.
+  val utils = Seq("cmp").map(u =>
+    buildPorted(base, m / u, pfx, rt, cflags :+ "-Wall", Seq(base / "firmware" / "utils" / s"$u.c"),
+                u, log))
+  // Sozobon as it was built on the Atari: K&R C with signed char (hcc compares a char with EOF),
+  // and neither TOS nor UNIXHOST defined, so paths take '/' and files are read in the board's own
+  // byte order. hcc also wants UNIX, which gives it an IEEE-to-FFP conversion for float constants;
+  // ld wants NHASH, its symbol hash size, as its makefile gave it. compat.h declares the library
+  // functions Sozobon leaves undeclared, which GCC 14 would reject; include/ has <ar.h>.
+  //
+  // And GCC is told not to exploit undefined behaviour that a 1991 compiler never did. jas copies
+  // a symbol name with `for (i = 0; p->name.here[i] && i < 8; i++)`, reading here[8] before the
+  // bound is tested; GCC reasons that the read means i < 8 always holds, drops the test, and an
+  // eight-character name then runs the copy off the end of an 8-byte array and the zero-fill
+  // after it round memory for ever -- a hang on the board that the host build never showed.
+  // -fno-aggressive-loop-optimizations keeps the test; the other three cover type punning,
+  // signed overflow and null checks, which old code relies on in the same way.
+  val sozoFlags = cflags ++ Seq("-fsigned-char", "-std=c89", "-w", "-I" + (sozo / "include"),
+                                "-fno-aggressive-loop-optimizations", "-fno-strict-aliasing",
+                                "-fwrapv", "-fno-delete-null-pointer-checks",
+                                "-include", (sozo / "compat.h").toString)
+  def sozobon(tool: String, units: Seq[String], extra: Seq[String] = Seq()): File =
+    buildPorted(base, m / tool, pfx, rt, sozoFlags ++ extra,
+                units.map(u => sozo / tool / s"$u.c"), tool, log)
+  val hcc = sozobon("hcc", Seq("d2", "decl", "expr", "fix", "fun", "g2", "gen", "gsub", "gunk", "main",
+                               "md", "nodes", "out_st", "p2", "pre", "tok", "subs_c"), Seq("-DUNIX"))
+  val top = sozobon("top", Seq("main", "io", "util", "sym", "func", "branch", "inst", "opcodes",
+                               "health", "data", "peep1", "peep2", "peep3", "reg"))
+  val jas = sozobon("jas", Seq("cbuf", "cpy", "gen", "hdr", "lex", "main", "ops", "opt", "parse",
+                               "pass", "scan", "sym"))
+  val ld  = sozobon("ld", Seq("main", "pass1", "pass2", "bio", "syms", "rel", "utls"),
+                    Seq("-DNHASH=64"))
+  tests ++ utils ++ Seq(hcc, top, jas, ld)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

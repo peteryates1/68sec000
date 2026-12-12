@@ -44,3 +44,6 @@ project/metals.sbt
 # Python bytecode
 __pycache__/
 *.pyc
+
+# ...except the Sozobon tests' expected outputs, which are made on a host and checked in
+!firmware/sozobon/tests/expected/*.o

@@ -29,3 +29,27 @@ From the head of every source file:
 
 Every file changed for this board carries a note saying so at the top, and the change itself is
 commented where it is made. Git history has the exact difference from the original.
+
+## Changed for the board
+
+| file | change | why |
+|---|---|---|
+| `hcc/nodes.h` | a floating-point constant is kept in a node as a 4-byte `float`, not a `double` | the node's two views overlay each other, laid out for a 4-byte double; with GCC's 8-byte one a constant was corrupted when the view changed |
+| `hcc/main.c` | `optnl()` declared static before its first use | GCC rejects a static definition after an implicit declaration |
+| `top/io.c`, `top/peep1.c`, `top/reg.c` | static functions declared at file scope before use | the same, and a static declaration inside a block, which GCC also rejects |
+
+## Added for the board
+
+Not part of Sozobon:
+
+- `compat.h`, forced into every file: K&R declarations of the library functions the sources call
+  without declaring, which GCC 14 rejects.
+- `include/ar.h`: the Atari's `<ar.h>`, which `ld` includes when built natively, rebuilt from
+  `ld/crossar.h`.
+- `tests/`: what the `ported` suite in `tools/runtests.py` compiles on the board, and in
+  `tests/expected/` what 32-bit host builds of the same tools made of it.
+
+The build is the `portedApps` task in `build.sbt`, with GCC on `firmware/libc`. Its flags matter:
+signed `char`, as on the Atari, and four that stop GCC exploiting undefined behaviour 1991
+compilers never did -- without `-fno-aggressive-loop-optimizations`, `jas` hangs on any
+eight-character symbol name (see "Sozobon C on the board" in `docs/board-notes.md`).

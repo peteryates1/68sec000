@@ -1,3 +1,8 @@
+/*
+ * MODIFIED for the 68sec000 board -- not the Sozobon original: tokenize() is declared static at file scope, where readline() had declared it static inside itself.
+ * GCC, which builds this for the board, rejects a static definition that follows a non-static
+ * declaration, and a static function declaration inside a block; Sozobon's own compiler accepted it.
+ */
 /* Copyright (c) 1988,1991 by Sozobon, Limited.  Author: Tony Andrews
  *
  * Permission is granted to anyone to use this software for any purpose
@@ -9,6 +14,8 @@
  *    of using this software, even if they result from defects in it.
  */
 #include "top.h"
+
+static void tokenize();	/* 68sec000: was declared inside readline() */
 
 /*
  * Low-level i/o routines.
@@ -51,7 +58,6 @@ bool
 readline()
 {
 	char	*fgets();
-	static	void	tokenize();
 	static	char	buf[LSIZE];
 
 	/*

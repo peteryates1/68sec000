@@ -5,10 +5,11 @@
  * or a reinstall onto the card. The ROM keeps the jobs only it can do -- bootstrap, the vector
  * table handover, and a monitor to fall back to.
  *
- * Memory, all of it fixed rather than relocated (see the README for why):
+ * Memory:
  *   $000000  vector table, 256 bytes, write-protected in region 0
  *   $101000  this image
- *   $120000  where a program is loaded to run, and where programs must link
+ *   $120000  where a program runs: a raw image is loaded here and must link here; a relocatable
+ *            one gets its basepage here and its text at $120100, and may use up to $17E000
  *   $17F000  the ROM monitor's variables; the stack grows down from $180000
  */
 #include "board.h"
@@ -19,6 +20,9 @@
 extern void dos_install_trap(void);
 extern void dos_set_args(const char *s);
 extern void dos_close_all(void);
+extern long dos_run(void *entry, void *arg);   /* syscall.S */
+extern void *memset(void *d, int c, unsigned long n);   /* minilibc.c */
+extern void *memcpy(void *d, const void *s, unsigned long n);
 
 static FATFS fs;
 static FIL   fil, fil2;
@@ -338,16 +342,117 @@ static void cmd_cp(char *from)
         err("cp", dest, fr);
 }
 
+static unsigned long get32(const unsigned char *p)
+{
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) |
+           ((unsigned long)p[2] << 8) | p[3];
+}
+
+/* Load a relocatable program -- an Atari executable, laid out in dosabi.h -- from `fil`, whose
+ * first DOS_PRG_HDR bytes are already in `hdr`. Returns its basepage, or 0 having said why not.
+ *
+ * The fixup list is a longword, the offset of the first longword to relocate (0: none), then a
+ * byte per further one: the distance from the last, 2 to 254 and even, or 1 for "254 further,
+ * relocating nothing", or 0 for the end. It is read in to the space just past the data, where the
+ * bss will be cleared over it once it has been applied. */
+static struct dos_basepage *load_prg(const char *name, const unsigned char *hdr)
+{
+    struct dos_basepage *bp = (struct dos_basepage *)DOS_TPA_BASE;
+    unsigned char *text = (unsigned char *)DOS_TPA_BASE + sizeof *bp;
+    unsigned long room = DOS_TPA_END - (unsigned long)text;
+    unsigned long fsize = f_size(&fil);
+    unsigned long tlen = get32(hdr + 2), dlen = get32(hdr + 6), blen = get32(hdr + 10);
+    unsigned long slen = get32(hdr + 14), img = tlen + dlen, fixlen, off;
+    unsigned char *f, *end;
+    FRESULT fr;
+    UINT n;
+
+    if (!tlen || (tlen | dlen) & 1 || tlen > fsize || dlen > fsize || slen > fsize ||
+        DOS_PRG_HDR + img + slen > fsize) {
+        say(name, 0, "Exec format error");
+        return 0;
+    }
+    fixlen = fsize - (DOS_PRG_HDR + img + slen);
+    if (img > room || blen > room - img || fixlen > room - img) {
+        say(name, 0, "Cannot allocate memory");
+        return 0;
+    }
+    fr = f_read(&fil, text, (UINT)img, &n);
+    if (fr == FR_OK && n != img)
+        fr = FR_INT_ERR;
+    f = text + img;
+    if (fr == FR_OK && fixlen)
+        fr = f_lseek(&fil, DOS_PRG_HDR + img + slen);
+    if (fr == FR_OK && fixlen)
+        fr = f_read(&fil, f, (UINT)fixlen, &n);
+    if (fr != FR_OK) { err(name, 0, fr); return 0; }
+
+    /* absflag (the header's last word) non-zero means no fixups; TOS ignores it and so do we
+     * whenever there is a list, but an absent list is only valid with it set or a 0 offset. */
+    end = f + fixlen;
+    off = fixlen >= 4 ? get32(f) : 0;
+    f += 4;
+    while (off) {
+        unsigned c;
+        if (off & 1 || img < 4 || off > img - 4) {
+            say(name, 0, "Exec format error (a fixup outside the program)");
+            return 0;
+        }
+        *(unsigned long *)(text + off) += (unsigned long)text;
+        do {
+            if (f >= end) {
+                say(name, 0, "Exec format error (the fixup list has no end)");
+                return 0;
+            }
+            c = *f++;
+            if (c == 1)
+                off += 254;
+        } while (c == 1);
+        if (c & 1) {
+            say(name, 0, "Exec format error (an odd fixup)");
+            return 0;
+        }
+        off = c ? off + c : 0;
+    }
+    memset(text + img, 0, blen);
+
+    memset(bp, 0, sizeof *bp);
+    bp->p_lowtpa = (unsigned long)bp;
+    bp->p_hitpa  = DOS_TPA_END;
+    bp->p_tbase  = (unsigned long)text;
+    bp->p_tlen   = tlen;
+    bp->p_dbase  = (unsigned long)text + tlen;
+    bp->p_dlen   = dlen;
+    bp->p_bbase  = (unsigned long)text + img;
+    bp->p_blen   = blen;
+    return bp;
+}
+
+/* Copy the arguments into a basepage's command line, as TOS did: a length byte, then the text. */
+static void set_cmdlin(struct dos_basepage *bp, const char *args)
+{
+    int i;
+    for (i = 0; args[i] && i < (int)sizeof bp->p_cmdlin - 2; i++)
+        bp->p_cmdlin[i + 1] = args[i];
+    bp->p_cmdlin[0] = (char)i;
+    bp->p_cmdlin[i + 1] = 0;
+}
+
 /* Anything that is not a built-in is a program, then its arguments, as a Linux shell takes them,
  * with /bin standing in for the whole of PATH. A bare name is looked for in /bin and nowhere else;
  * a name with a slash in it is a path, run as given -- so a program at the root is ./name, as on
  * Linux, and a stray file at the root can never stand in for one in /bin. The "./" itself is
  * dropped because there is no current directory: every path starts at the root.
- * The program is loaded at $120000 and CALLED rather than jumped to, so an `rts` comes back here
- * -- the contract the ROM monitor's G uses as well. */
+ *
+ * Two kinds of program, told apart by their first word as Linux tells an ELF file from a script:
+ * a relocatable one (dosabi.h), which may be linked anywhere, and a raw image, which is read in
+ * whole at $120000 and must have been linked there. Either is CALLED, through dos_run, so an
+ * `rts` comes back here -- the contract the ROM monitor's G uses as well -- and so does DOS_EXIT. */
 static void run_program(const char *name, const char *args)
 {
     const char *path = name, *p;
+    unsigned char hdr[DOS_PRG_HDR];
+    struct dos_basepage *bp;
     int bare = 1;
     FRESULT fr;
     UINT n;
@@ -374,13 +479,28 @@ static void run_program(const char *name, const char *args)
         return;
     }
     if (fr != FR_OK) { err(name, 0, fr); return; }
-    fr = f_read(&fil, (void *)DOS_PROG_BASE, (UINT)DOS_PROG_MAX, &n);
-    f_close(&fil);
-    if (fr != FR_OK) { err(name, 0, fr); return; }
-    if (!n) { say(name, 0, "empty file"); return; }
+    fr = f_read(&fil, hdr, sizeof hdr, &n);
+    if (fr != FR_OK) { f_close(&fil); err(name, 0, fr); return; }
 
-    dos_set_args(args);
-    ((void (*)(void))DOS_PROG_BASE)();
+    if (n == sizeof hdr && hdr[0] == (DOS_PRG_MAGIC >> 8) && hdr[1] == (DOS_PRG_MAGIC & 0xFF)) {
+        bp = load_prg(name, hdr);
+        f_close(&fil);
+        if (!bp)
+            return;
+        set_cmdlin(bp, args);
+        dos_set_args(args);
+        dos_run((void *)bp->p_tbase, bp);
+    } else {
+        if (!n) { f_close(&fil); say(name, 0, "empty file"); return; }
+        memcpy((void *)DOS_PROG_BASE, hdr, n);
+        fr = FR_OK;
+        if (n == sizeof hdr)
+            fr = f_read(&fil, (char *)DOS_PROG_BASE + n, (UINT)(DOS_PROG_MAX - n), &n);
+        f_close(&fil);
+        if (fr != FR_OK) { err(name, 0, fr); return; }
+        dos_set_args(args);
+        dos_run((void *)DOS_PROG_BASE, 0);
+    }
     dos_close_all();
     dos_set_args("");
 }
@@ -511,7 +631,7 @@ static void cmd_go(const char *args)
         return;
     }
     dos_set_args(skip_spaces(p));
-    ((void (*)(void))addr)();
+    dos_run((void *)addr, 0);
     dos_close_all();
     dos_set_args("");
 }
@@ -540,9 +660,11 @@ static void cmd_free(void)
 {
     con_puts("  $000000  vector table, 256 bytes, write-protected\n"
              "  $101000  this DOS\n"
-             "  $120000  programs, ");
+             "  $120000  programs: ");
     con_putdec(DOS_PROG_MAX / 1024);
-    con_puts("KB\n"
+    con_puts("KB raw, or ");
+    con_putdec((DOS_TPA_END - DOS_TPA_BASE) / 1024);
+    con_puts("KB relocatable\n"
              "  $17F000  monitor variables; stack grows down from $180000\n");
 }
 

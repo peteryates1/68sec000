@@ -1366,7 +1366,8 @@ and `reads` -- fill 64KB, then only read it in five bus patterns and eight data 
 what changed. `reads` is the one that found the SRAM corrupting itself; see the section on that
 below. Then `dos`, the system-call layer tested from inside a DOS program -- see "DOS_READ,
 closed" at the end -- and, with writing, `fatw` and `shell` (see "Writing to the card"). Every
-suite passes: 9 suites, 252 checks, 0 failed. The two
+suite passes: 9 suites, 252 checks, 0 failed. Then `ported` (see "Sozobon C on the board"):
+10 suites, 334 checks, 0 failed. The two
 soaks take minutes, so `runtests.py` allows them 600s and 900s against 180s for the rest. A suite
 that crashes into the monitor is reported as soon as the ROM prints the exception, not after its
 timeout.
@@ -1822,3 +1823,103 @@ suite now has 600 seconds so that the once is not reported as a hang.
   Power loss mid-write is the same.
 - **Writes are synchronous and slow.** Each sector goes out as it fills, at roughly 10ms a
   sector including the card's programming time; nothing is cached beyond FatFs's own buffers.
+
+## Sozobon C on the board
+
+The question was whether a C compiler could run on the board itself. vbcc was ruled out: it needs
+about a megabyte for even small programs, and its licence forbids commercial use. Sozobon C 2.0 is
+small, freely redistributable, and a complete K&R toolchain for this very CPU: `hcc`, `top`, `jas`
+and `ld`, written for the Atari ST.
+
+### Relocatable programs, in the Atari's format
+
+Sozobon's `ld` writes GEMDOS executables, and those are relocatable, which the DOS's programs were
+not: they linked at `$120000`, so one program could never load another. The DOS now loads that
+format (README, "Relocatable programs"), and the choice of it is what lets the compiler's output
+run unchanged. GCC programs reach it through `tools/elf2prg.py`. A raw image still loads as before;
+the first word tells them apart.
+
+Three things came with it. A basepage, at the bottom of the program's memory in GEMDOS's layout,
+is how a relocatable program learns where its bss ends and its memory stops -- a link-time
+constant can no longer say. `dos_run` (`syscall.S`) calls every program with the DOS's registers
+and stack pointer saved, so that `DOS_EXIT`, new as call 14, can unwind to the shell from any
+depth. And the loader checks every fixup before it applies it, with a refusal and a reason for
+each way a file can be wrong; the `ported` suite feeds it one of each.
+
+`DOS_EXIT` took the number the `dos` suite used as its "no such call" probe, `DOS_NCALLS`. A copy
+of `t_dos.bin` built before the change called 14 expecting `DOS_EBADCALL`, and exited instead,
+silently, in the middle of its checks: the suite then timed out. Rebuilding it fixes it, and the
+copy in `/bin` was replaced.
+
+### hcc
+
+Cross-built with GCC on `firmware/libc`, `hcc` compiled all seventeen of its own sources on the
+board, each byte for byte what a 32-bit host build made of it: 20 to 35 seconds a file, at most
+82KB of heap (`out_st.c`) and 1.7KB of stack. Two changes to its sources:
+
+- **`nodes.h`: a floating-point constant is kept as a 4-byte float.** A node has two views that
+  overlay each other, laid out for Sozobon's own compiler, whose `double` was 4 bytes. With
+  GCC's 8-byte double the second half of `e_fval` lies under `g_betw`, so a constant lost its low
+  word on the board and its exponent on x86 when the node changed view: 0.1 came out as
+  `$ccccc83d` instead of `$cccccd3d`. The value is narrowed to 24-bit FFP in the end, so a float
+  loses nothing. With the change, 0.1, 10.0, 1e10 and 1e-10 come out exactly as Sozobon's own
+  `subs_tos.s` has them.
+- **`main.c`: `optnl()` is declared static before its first use**, because GCC rejects a static
+  definition after an implicit declaration. The 2016 git import had made it `void optnl()`, which
+  `hcc` then rejects in its own source ("bad 2nd decl of optnl"); the import here is the 1991
+  original, so it compiles itself cleanly.
+
+The runtime it was measured on needed two discoveries of its own. Debian's `libgcc` soft float is
+68020 code (`bsr.l`, and FPU instructions in the conversions), which `check68000.py` rejected, so
+the library builds GCC's `lb1sf68.S` and `fpgnulib.c` itself, for the 68000. And in a GNU `ld`
+script `. = ASSERT(...)` leaves the location counter at 1, the value of the condition: the first
+version computed its heap start after one, put the heap at `$10`, and the first `malloc` wrote
+into the vector table -- caught by its write protection. The relocatable link has no such symbols
+at all now; the heap comes from the basepage.
+
+### top, jas and ld
+
+`top` needed its static functions declared before use, as `main.c` did (`io.c`, `peep1.c` and
+`reg.c`, marked). `ld` needed `<ar.h>`, which was part of the Atari system rather than the sources:
+`firmware/sozobon/include/ar.h` rebuilds it from `crossar.h`. The library grew what they use:
+Unix file descriptors, `freopen` (jas writes its object through `stdout`), `setjmp`, a small
+`fscanf`, and dLibs' `lread`.
+
+Then `jas` hung on the board assembling `crt0.s`, while the host build of it assembled the same
+file. Cutting the file in pieces narrowed it to a symbol name of exactly eight characters,
+`__brklim`. The name copy in `sym.c` is
+
+    for ( i = 0; p->name.here[i] && i < 8; i++ )
+
+which reads `here[8]` before testing the bound. That read is undefined behaviour, so GCC may
+assume it never happens -- that `i < 8` always holds -- and it did: the board's code had no bound
+test left. An eight-character name ran the copy off the end of the destination, and the zero-fill
+loop after it, which stops only at `i == 8`, then wrote zeros round memory for ever. The 1991
+compilers never made that inference. Sozobon is now built with `-fno-aggressive-loop-optimizations`,
+which keeps the test, and with `-fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks` for
+the other assumptions old code makes in the same way; the sources are unchanged. The host build,
+at `-O1`, evidently did not make it -- which is why only the board showed it. The `ported` suite assembles `crt0.s`, so it holds the fix.
+
+### What the checks rest on
+
+The board's outputs are compared with what host builds of the same tools make: 32-bit builds,
+because Sozobon assumes 32-bit `long`s and pointers throughout. The VM has no 32-bit C library
+(`gcc-multilib` is not installed), so the expected outputs in `firmware/sozobon/tests/expected`
+were made on another machine and are checked in rather than made by the build.
+
+### The gate
+
+`ported` copies the current builds into a directory of its own and runs them from there, so it
+tests the tree rather than whatever `/bin` holds: the hand-made relocatable program and the six
+broken ones, `libctest` and `fptest` (their checks counted into its own), `cmp`, and the four
+tools against `tests/expected`, ending with the program they built running. 82 checks. The full
+gate, after a reconfigure of the FPGA: 10 suites, 334 checks, 0 failed (631s).
+
+### Not done yet
+
+- A C library for the programs `hcc` makes. Its `int` is 16 bits, so `firmware/libc` cannot serve;
+  `firmware/hcclib` has the startup code and the system call stub so far.
+- Its runtime support: `lmul`/`ldiv`/`lrem` and their unsigned forms, and floating point in
+  Motorola's FFP format (`fpadd`, `fpmul`, `fpcmp`, `fpltof` and the rest).
+- `cc`, to run the passes itself, which needs a system call for one program to run another --
+  now possible, since a relocatable child can load above its parent.

@@ -13,13 +13,13 @@ Exits non-zero if any suite fails or does not finish, so this is usable as a gat
     tools/runtests.py                 # every suite
     tools/runtests.py sram sd         # just these
 """
-import argparse, os, re, sys, time
+import argparse, os, re, struct, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardlib import (open_board, to_monitor, load, send, until, read_available, dbg,
                       start_dos, dos_cmd)
 
-SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "mstat"]
+SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "ported", "mstat"]
 # Suites that are DOS programs rather than bare images, with the arguments `go` gives them. The
 # DOS is loaded and started first, then the suite goes to $120000 through the shell's `l`.
 DOS_SUITES = {"dos": "test.txt"}
@@ -155,8 +155,147 @@ def shell_suite(fd, timeout):
     return ("shell", tally[0], tally[1]), text, ""
 
 
+def prg(text, data=b"", bss=0, fix=b"\0\0\0\0", tlen=None):
+    """A relocatable program made by hand: the Atari header dosabi.h describes, then the parts."""
+    return struct.pack(">HIIIIIIH", 0x601A, len(text) if tlen is None else tlen, len(data), bss,
+                       0, 0, 0, 0) + text + data + fix
+
+
+# move.l #msg,%a0 / moveq #DOS_PUTS,%d0 / trap #1 / moveq #0,%d0 / rts / msg: the one address in
+# it, at offset 2, is right only if the loader relocated it.
+HELLO = bytes.fromhex("207C0000000E" "7001" "4E41" "7000" "4E75") + b"relocated ok\n\0"
+
+
+def ported_suite(fd, timeout):
+    """Relocatable programs: the DOS's loader, and the programs ported to it on firmware/libc.
+    The current builds are copied into a directory of their own, prg.tmp, and run from there by
+    path, so the suite tests this tree rather than whatever /bin holds. A program made by hand
+    must come out relocated, and broken ones must be refused with the reason rather than run.
+    libctest and fptest count their own checks into this suite's.
+
+    Then the Sozobon tools, each against what a host build of the same tool made from the same
+    input (firmware/sozobon/tests/expected): hcc compiles hcctest.c, top optimises the result and
+    jas assembles that; and hcc, top, jas and ld turn hello.c, with firmware/hcclib's crt0.s and
+    dos.s, into a program that must match the host's byte for byte and must run."""
+    D, B, T = "prg.tmp", "target/m68k/bin", "firmware/sozobon/tests"
+    E = f"{T}/expected"
+    files = [(f"{B}/{p}", p) for p in ("libctest", "fptest", "cmp", "hcc", "top", "jas", "ld")]
+    files += [(f"{T}/hcctest.c", "hcctest.c"), (f"{T}/hello.c", "hello.c"),
+              ("firmware/hcclib/crt0.s", "crt0.s"), ("firmware/hcclib/dos.s", "dos.s"),
+              (f"{E}/hcctest.o", "hcctest.ref"), (f"{E}/hello", "hello.ref")]
+    made_here = ["hcctest.s", "hcctest2.s", "hcctest.o", "hello.s", "hello2.s", "hello.o",
+                 "crt0.o", "dos.o", "hello"]
+    for path, _ in files:
+        if not os.path.exists(path):
+            return None, "", f"{path} does not exist -- run `sbt portedApps`"
+    tmp = tempfile.mkdtemp(prefix="ported")
+    made = {
+        "good": prg(HELLO, fix=struct.pack(">I", 2) + b"\0"),
+        "oddtext": prg(HELLO, tlen=len(HELLO) - 1),
+        "notext": prg(b"", data=HELLO),
+        "outside": prg(HELLO, fix=struct.pack(">I", len(HELLO)) + b"\0"),
+        "noend": prg(HELLO, fix=struct.pack(">I", 2) + b"\4"),
+        "oddfix": prg(HELLO, fix=struct.pack(">I", 2) + b"\3\0"),
+        "huge": prg(HELLO, bss=0x100000, fix=struct.pack(">I", 2) + b"\0"),
+    }
+    for name, body in made.items():
+        with open(os.path.join(tmp, name), "wb") as f:
+            f.write(body)
+        files.append((os.path.join(tmp, name), name))
+    e = start_dos(fd)
+    if e:
+        return None, "", e
+    log, tally = [], [0, 0]
+
+    def cmd(c, t=30.0):
+        return dos_cmd(fd, c, t)
+
+    def check(ok, name, out=None):
+        tally[0 if ok else 1] += 1
+        if not ok:
+            log.append(f"   FAIL {name}" + (f"  [{out.strip()[-160:]!r}]" if out is not None else ""))
+
+    def clean():
+        for _, name in files:
+            cmd(f"rm {D}/{name}")
+        for name in made_here:
+            cmd(f"rm {D}/{name}")
+        cmd(f"rmdir {D}")
+
+    clean()
+    cmd(f"mkdir {D}")
+    for path, name in files:
+        size = os.path.getsize(path)
+        ok = load(fd, path, "120000", "l", b"A> ") is not None
+        out = cmd(f"save {D}/{name}", 60.0) if ok else ""
+        check(ok and f"saved {size} bytes from 00120000" in out, f"copy {name} to the card", out)
+
+    out = cmd(f"{D}/good");    check("relocated ok" in out, "a program made by hand runs, relocated", out)
+    for name, why in (("oddtext", "Exec format error"), ("notext", "Exec format error"),
+                      ("outside", "a fixup outside the program"),
+                      ("noend", "the fixup list has no end"), ("oddfix", "an odd fixup"),
+                      ("huge", "Cannot allocate memory")):
+        out = cmd(f"{D}/{name}")
+        check(f"{D}/{name}: " in out and why in out and "relocated ok" not in out,
+              f"{name}: refused with \"{why}\"", out)
+
+    for c, suite, t in ((f'{D}/libctest one "two words"', "libc", 120.0),
+                        (f"{D}/fptest", "softfp", 60.0)):
+        out = cmd(c, t)
+        m = re.search(rf"RESULT {suite} pass=(\d+) fail=(\d+)", out)
+        if m:
+            tally[0] += int(m.group(1)); tally[1] += int(m.group(2))
+            log += [x for x in out.replace("\r", "").split("\n") if "FAIL" in x]
+        else:
+            check(False, f"{c}: no RESULT line", out)
+
+    def same_text(path, want_path, what):
+        out = cmd(f"cat {path}", 60.0).replace("\r\n", "\n")
+        want = open(want_path).read()
+        check(out == want, what, out)
+        if out != want:
+            a, b = out.split("\n"), want.split("\n")
+            i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+            log.append(f"     first difference at line {i + 1}: board {a[i:i + 1]!r}, "
+                       f"host {b[i:i + 1]!r}")
+
+    def quietly(c, what, t=120.0):
+        out = cmd(c, t)
+        check(out.strip() == "", what, out)
+
+    out = cmd(f"{D}/cmp {D}/hcctest.c {D}/hello.c")
+    check(f"{D}/hcctest.c {D}/hello.c differ: byte" in out, "cmp reports where two files differ", out)
+    quietly(f"{D}/cmp {D}/hcctest.c {D}/hcctest.c", "cmp of a file with itself says nothing")
+
+    quietly(f"{D}/hcc {D}/hcctest.c", "hcc compiles hcctest.c without a word")   # .s beside the .c
+    same_text(f"{D}/hcctest.s", f"{E}/hcctest.s", "... into exactly the host hcc's assembly")
+    quietly(f"{D}/top {D}/hcctest.s {D}/hcctest2.s", "top optimises it")
+    same_text(f"{D}/hcctest2.s", f"{E}/hcctest2.s", "... exactly as the host's top does")
+    quietly(f"{D}/jas -o {D}/hcctest.o {D}/hcctest2.s", "jas assembles that")
+    quietly(f"{D}/cmp {D}/hcctest.o {D}/hcctest.ref", "... into the host jas's object, byte for byte")
+
+    for c in (f"{D}/hcc {D}/hello.c", f"{D}/top {D}/hello.s {D}/hello2.s",
+              f"{D}/jas -o {D}/hello.o {D}/hello2.s",
+              f"{D}/jas -o {D}/crt0.o {D}/crt0.s",        # __brklim: an 8-character name
+              f"{D}/jas -o {D}/dos.o {D}/dos.s",
+              f"{D}/ld -o {D}/hello {D}/crt0.o {D}/hello.o {D}/dos.o"):
+        quietly(c, c.replace(f"{D}/", "").split(" -o")[0].split(" ")[0] + ": " +
+                c.replace(f"{D}/", ""))
+    quietly(f"{D}/cmp {D}/hello {D}/hello.ref", "ld's program is the host ld's, byte for byte")
+    out = cmd(f"{D}/hello")
+    check("hello from hcc, top, jas and ld" in out, "and the program the board built runs", out)
+
+    clean()
+    out = cmd("ls");           check(D not in out, "the test directory is gone", out)
+    for name in made:
+        os.remove(os.path.join(tmp, name))
+    os.rmdir(tmp)
+    text = "\r\n".join(log + [f"RESULT ported pass={tally[0]} fail={tally[1]}"])
+    return ("ported", tally[0], tally[1]), text, ""
+
+
 # Suites driven from the host rather than run on the board.
-HOST_SUITES = {"shell": shell_suite}
+HOST_SUITES = {"shell": shell_suite, "ported": ported_suite}
 
 
 def run_suite(fd, name, timeout):
