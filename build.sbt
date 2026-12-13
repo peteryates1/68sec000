@@ -30,8 +30,10 @@
 //   sbt installDos                build it and write it to the card as the boot image
 //   sbt dosApp                    build firmware/dosapps/cat.c, a program for the DOS
 //   sbt portedApps                build the relocatable programs: libctest, fptest, cmp, and
-//                                 Sozobon's hcc, top, jas and ld
+//                                 Sozobon's hcc, top, jas, ld and ar
 //   sbt installApps               put the DOS programs on the card in /bin
+//   sbt installHcclib             build the C library for hcc's programs on the board, with the
+//                                 board's own tools, into /usr/lib; the headers to /usr/include
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -109,6 +111,7 @@ lazy val dosImage = taskKey[File]("build the DOS")
 lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it")
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
 lazy val installApps = taskKey[Unit]("put the DOS programs on the card, in /bin, through the DOS itself")
+lazy val installHcclib = taskKey[Unit]("build firmware/hcclib on the board with its own tools, into /usr/lib")
 lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
 lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
 lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
@@ -481,6 +484,18 @@ installApps := {
   if (rc != 0) sys.error(s"dosput.py failed (exit $rc)")
 }
 
+// The library for the programs hcc compiles. Nothing of it is compiled here: tools/hcclib.py
+// sends the sources and has the board's hcc, top, jas and ar -- the ones installApps put in /bin
+// -- build crt0.o and libc.a in /usr/lib, leaving the sources in /usr/src/libc.
+installHcclib := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  installApps.value
+  val cmd = Seq("python3", "-I", "-B", (base / "tools" / "hcclib.py").getAbsolutePath)
+  val rc = Process(cmd, base) ! ProcessLogger(l => log.info(l), l => log.error(l))
+  if (rc != 0) sys.error(s"hcclib.py failed (exit $rc)")
+}
+
 // A program for the DOS: links at $120000 and reaches the outside world only through TRAP #1.
 // It shares cstart.S and minilibc.c with the DOS rather than having copies -- the paths look odd
 // in the object names and that is the price of not duplicating them.
@@ -669,7 +684,8 @@ portedApps := {
                                "pass", "scan", "sym"))
   val ld  = sozobon("ld", Seq("main", "pass1", "pass2", "bio", "syms", "rel", "utls"),
                     Seq("-DNHASH=64"))
-  tests ++ utils ++ Seq(hcc, top, jas, ld)
+  val ar  = buildPorted(base, m / "ar", pfx, rt, sozoFlags, Seq(sozo / "tools" / "ar.c"), "ar", log)
+  tests ++ utils ++ Seq(hcc, top, jas, ld, ar)
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

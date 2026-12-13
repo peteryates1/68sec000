@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardlib import (open_board, to_monitor, load, send, until, read_available, dbg,
                       start_dos, dos_cmd)
 
-SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "ported", "mstat"]
+SUITES = ["bus", "reads", "sram", "sd", "fatfs", "fatw", "dos", "shell", "ported", "hcclib",
+          "mstat"]
 # Suites that are DOS programs rather than bare images, with the arguments `go` gives them. The
 # DOS is loaded and started first, then the suite goes to $120000 through the shell's `l`.
 DOS_SUITES = {"dos": "test.txt"}
@@ -294,8 +295,88 @@ def ported_suite(fd, timeout):
     return ("ported", tally[0], tally[1]), text, ""
 
 
+def hcclib_suite(fd, timeout):
+    """The C library for hcc's programs (firmware/hcclib), built on the board by the current
+    builds of hcc, top, jas and ar, copied with its sources into a directory of their own, from
+    the lists tools/hcclib.py installs it with. Then libtest and ffptest are compiled and linked
+    against it there, and run: they check it from the inside and count their checks into this
+    suite's."""
+    import hcclib
+    D, B, T = "hcl.tmp", "target/m68k/bin", "firmware/hcclib/tests"
+    I = f"{D}/include"
+    files = [(f"{B}/{t}", f"{D}/{t}") for t in ("hcc", "top", "jas", "ld", "ar")]
+    files += hcclib.files(D, I)
+    files += [(f"{T}/{f}", f"{D}/{f}") for f in ("libtest.c", "ffptest.c", "cases.h", "fpcases.h")]
+    tests = ("libtest", "ffptest")
+    made = hcclib.scratch(D) + [f"{D}/{x}" for x in ("crt0.o", "libc.a", "t1.txt", "t2.txt",
+                                                     "t3.txt")]
+    made += [f"{D}/{t}{x}" for t in tests for x in (".s", "2.s", ".o", "")]
+    for path, _ in files:
+        if not os.path.exists(path):
+            return None, "", f"{path} does not exist -- run `sbt portedApps`"
+    e = start_dos(fd)
+    if e:
+        return None, "", e
+    log, tally = [], [0, 0]
+
+    def cmd(c, t=30.0):
+        return dos_cmd(fd, c, t)
+
+    def check(ok, name, out=None):
+        tally[0 if ok else 1] += 1
+        if not ok:
+            log.append(f"   FAIL {name}" + (f"  [{out.strip()[-160:]!r}]" if out is not None else ""))
+
+    def quietly(c, t=600.0):
+        out = cmd(c, t)
+        check(out.strip() == "", c.replace(f"{D}/", ""), out)
+
+    def clean():
+        for _, card in files:
+            cmd(f"rm {card}")
+        for m in made:
+            cmd(f"rm {m}")
+        cmd(f"rmdir {I}")
+        cmd(f"rmdir {D}")
+
+    clean()
+    cmd(f"mkdir {D}")
+    cmd(f"mkdir {I}")
+    for path, card in files:
+        ok = load(fd, path, "120000", "l", b"A> ") is not None
+        out = cmd(f"save {card}", 60.0) if ok else ""
+        check(ok and "saved" in out, f"copy {card} to the card", out)
+
+    for c in hcclib.steps(f"{D}/", D, I, D):
+        quietly(c)
+    out = cmd(f"{D}/ar t {D}/libc.a")
+    members = [x.strip() for x in out.replace("\r", "").split("\n") if x.strip()]
+    check(members == [f"{u}.o" for u in hcclib.C_UNITS + hcclib.S_UNITS],
+          "ar t lists the library's members, in order", out)
+
+    for t in tests:
+        quietly(f"{D}/hcc -I{I} -I{D} {D}/{t}.c")       # -I{D} for "cases.h": no current directory
+        quietly(f"{D}/top {D}/{t}.s {D}/{t}2.s")
+        quietly(f"{D}/jas -o {D}/{t}.o {D}/{t}2.s")
+        quietly(f"{D}/ld -o {D}/{t} {D}/crt0.o {D}/{t}.o {D}/libc.a")
+    for c, suite in ((f'{D}/libtest one "two words" {D}', "hcclib"), (f"{D}/ffptest", "ffp")):
+        out = cmd(c, 300.0)
+        m = re.search(rf"RESULT {suite} pass=(\d+) fail=(\d+)", out)
+        if m:
+            tally[0] += int(m.group(1)); tally[1] += int(m.group(2))
+            log += [x for x in out.replace("\r", "").split("\n") if x.strip()
+                    and not x.startswith("RESULT")]
+        else:
+            check(False, f"{c}: no RESULT line", out)
+
+    clean()
+    out = cmd("ls");           check(D not in out, "the test directory is gone", out)
+    text = "\r\n".join(log + [f"RESULT hcclib pass={tally[0]} fail={tally[1]}"])
+    return ("hcclib", tally[0], tally[1]), text, ""
+
+
 # Suites driven from the host rather than run on the board.
-HOST_SUITES = {"shell": shell_suite, "ported": ported_suite}
+HOST_SUITES = {"shell": shell_suite, "ported": ported_suite, "hcclib": hcclib_suite}
 
 
 def run_suite(fd, name, timeout):
