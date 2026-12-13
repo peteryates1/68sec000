@@ -11,6 +11,14 @@
 #include "top.h"
 
 /*
+ * Modified for the 68sec000 board (see firmware/sozobon/README.md), where marked "68sec000":
+ * getsym finds a symbol through a hash table rather than by searching the whole list. A function
+ * with a switch table had getsym called for every table entry at every step of the register
+ * analysis, and with a hundred labels or more that was millions of strcmps: optimising the
+ * library's _doscan took eight minutes on the board, and now takes seconds. The output is the same.
+ */
+
+/*
  * Symbol table:
  *
  * For each symbol, contains a pointer to the block starting at the
@@ -20,10 +28,25 @@ struct	sym {
 	char	*name;
 	BLOCK	*bp;
 	struct	sym	*next;
+	struct	sym	*hnext;		/* 68sec000: the next in its hash chain */
 };
 
 struct	sym	*sfirst = NULL;
 struct	sym	*slast  = NULL;
+
+#define	SHASH	128			/* 68sec000: the hash table, a power of two */
+static	struct	sym	*shash[SHASH];
+
+static int
+symhash(name)
+register char	*name;
+{
+	register unsigned h = 0;
+
+	while (*name)
+		h = h * 31 + (*name++ & 0xff);
+	return h & (SHASH - 1);
+}
 
 /*
  * newblock(name) - allocate a new block structure and initialize it
@@ -85,6 +108,8 @@ register char	*name;
 
 	new->name = new->bp->name;
 	new->next = NULL;
+	new->hnext = shash[symhash(name)];	/* 68sec000 */
+	shash[symhash(name)] = new;
 
 	if (sfirst == NULL)
 		sfirst = slast = new;
@@ -108,7 +133,7 @@ register char	*name;
 {
 	register struct	sym	*sp;
 
-	for (sp = sfirst; sp != NULL ;sp = sp->next) {
+	for (sp = shash[symhash(name)]; sp != NULL ;sp = sp->hnext) {	/* 68sec000 */
 		if (strcmp(sp->name, name) == 0)
 			return sp->bp;
 	}
@@ -149,6 +174,12 @@ freesym()
 		free(sp);
 	}
 	sfirst = slast = NULL;
+	{
+		register int	i;
+
+		for (i = 0; i < SHASH ;i++)	/* 68sec000 */
+			shash[i] = NULL;
+	}
 }
 
 char *

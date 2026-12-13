@@ -36,7 +36,12 @@ commented where it is made. Git history has the exact difference from the origin
 |---|---|---|
 | `hcc/nodes.h` | a floating-point constant is kept in a node as a 4-byte `float`, not a `double` | the node's two views overlay each other, laid out for a 4-byte double; with GCC's 8-byte one a constant was corrupted when the view changed |
 | `hcc/main.c` | `optnl()` declared static before its first use | GCC rejects a static definition after an implicit declaration |
+| `hcc/p2.c` | `newfcon` given the flags argument two callers left out; `<=` and `>=` folded the right way round | folding two float constants, `2.75 * 4.0`, crashed: the stray flags sent the folded leaf to `b_assoc`. And `2.0 <= 3.0` folded to 0 |
+| `hcc/pre.c` | the default include directory is `/usr/include` | it was the author's own, `/home/hans/sozobon/include` |
 | `top/io.c`, `top/peep1.c`, `top/reg.c` | static functions declared at file scope before use | the same, and a static declaration inside a block, which GCC also rejects |
+| `top/sym.c` | `getsym` finds a label through a hash table | it searched the whole list, and the register analysis calls it for every entry of a switch table at every step: 5.7 million `strcmp`s for the library's `_doscan`, eight minutes on the board. The output is the same |
+| `jas/scan.c` | `yylex` frees the two copies of a word it scanned when the word is a directive or a mnemonic | they leaked, two blocks a statement: `hcclib`'s 100KB test took 580KB of heap, more than a program has on the board, and now takes 250KB. The output is the same |
+| `tools/ar.c` | `/` separates a path's directories | it was the Atari's `\`, so a member went in under its whole path, cut to 14 characters |
 
 ## Added for the board
 

@@ -11,6 +11,13 @@
  *    of using this software, even if they result from defects in it.
  */
 
+/*
+ * Modified for the 68sec000 board (see firmware/sozobon/README.md), where marked "68sec000":
+ * yylex frees the two copies of a word it has scanned when the word is a directive or a
+ * mnemonic, as it already did when the word was a symbol. They leaked, two blocks a statement,
+ * and a 100KB source took 580KB of heap, more than a program has on the board; it now takes 250KB.
+ */
+
 #include "jas.h"
 #include "scan.h"
 #include "parse.h"
@@ -181,6 +188,8 @@ yylex()
 								yywidth = rp->value;
 						}
 #endif
+						free( tnm );	/* 68sec000 */
+						free( nm );
 						return rp->token;
 					} else if ( d < 0 ) {
 						hi = i-1;
@@ -209,6 +218,8 @@ yylex()
 					sp->inst = ip;
 					sp->misc = misc;
 					yylval.stmt = sp; 
+					free( tnm );	/* 68sec000 */
+					free( nm );
 					return INSTR;
 				}
 			}

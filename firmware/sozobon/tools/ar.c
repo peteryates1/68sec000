@@ -9,6 +9,12 @@
  *    of using this software, even if they result from defects in it.
  */
 
+/*
+ * Modified for the 68sec000 board (see firmware/sozobon/README.md), where marked "68sec000":
+ * a path's directories are separated by '/', not the Atari's '\\', so a member is stored
+ * under its own name rather than the whole path.
+ */
+
 static	char	Version[] =
 "ar: version 2.00  Copyright (c) 1988,89,90,91 by Sozobon, Limited.";
 
@@ -43,7 +49,7 @@ static	char	Version[] =
 
 #include <fcntl.h>
 
-#define	SEPCHAR	'\\'
+#define	SEPCHAR	'/'	/* 68sec000: was '\\' */
 #define	ACMODE	0
 #define	FCMODE	0
 #define SIZE(a)	(a).ar_size

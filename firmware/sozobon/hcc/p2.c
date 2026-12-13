@@ -15,6 +15,12 @@
  *	Constant folding, typing of nodes, simple transformations.
  */
 
+/*
+ * Modified for the 68sec000 board (see firmware/sozobon/README.md), in the places marked
+ * "68sec000" below: newfcon is given the flags argument it takes, which two callers left out,
+ * and b2f folds <= and >= the right way round.
+ */
+
 #include <stdio.h>
 #include "param.h"
 #include "tok.h"
@@ -564,8 +570,8 @@ NODE *np;
 	}
 
 	if (np->n_left->e_token == FCON) {
-		if (np->e_token == UNARY '-')
-			newfcon(np, -(np->n_left->e_fval));
+		if (np->e_token == UNARY '-')	/* 68sec000: the flags were missing */
+			newfcon(np, -(np->n_left->e_fval), np->n_left->e_flags);
 		return;
 	}
 	if (np->n_left->e_token != ICON)
@@ -757,10 +763,10 @@ double l,r;
 			ix = l>r;	isint++;	break;
 	case '<':
 			ix = l<r;	isint++;	break;
-	case LTEQ:
-			ix = l>=r;	isint++;	break;
-	case GTEQ:
+	case LTEQ:			/* 68sec000: these two were swapped */
 			ix = l<=r;	isint++;	break;
+	case GTEQ:
+			ix = l>=r;	isint++;	break;
 	case DOUBLE '=':
 			ix = l==r;	isint++;	break;
 	case NOTEQ:
@@ -770,8 +776,8 @@ double l,r;
 	}
 	if (isint)
 		newicon(np, (long)ix, 0);
-	else
-		newfcon(np, x);
+	else		/* 68sec000: the flags were missing, and garbage in them sent confold */
+		newfcon(np, x, 0);	/* to b_assoc on what is now a leaf, which crashed */
 }
 
 same_type(a,b)

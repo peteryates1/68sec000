@@ -19,6 +19,11 @@
  *		getnode()	returns next "token node"
  */
 
+/*
+ * Modified for the 68sec000 board (see firmware/sozobon/README.md), where marked "68sec000":
+ * the board's include directory is /usr/include.
+ */
+
 #include <stdio.h>
 #include "param.h"
 #include "tok.h"
@@ -705,7 +710,7 @@ static int idir_n = 4;		/* number of entries in above table */
 #else
 char *srchlist[MAXIDIR] = {
 	"",
-	"/home/hans/sozobon/include/",	/* change this to cross incl dir */
+	"/usr/include/",	/* 68sec000: the board's; was /home/hans/sozobon/include/ */
 	0
 };
 static int idir_n = 2;

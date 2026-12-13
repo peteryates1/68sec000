@@ -29,7 +29,7 @@ static FIL   fil, fil2;
 static DIR   dir;
 static unsigned long last_addr, last_len;   /* the last image `l` took, for `save` */
 static FILINFO fno;
-static char  line[128];
+static char  line[256];   /* a command line: ar and ld take long ones */
 static char  xfer[512];
 
 static const char *skip_spaces(const char *p)
