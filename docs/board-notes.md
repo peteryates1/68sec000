@@ -1903,9 +1903,16 @@ at `-O1`, evidently did not make it -- which is why only the board showed it. Th
 ### What the checks rest on
 
 The board's outputs are compared with what host builds of the same tools make: 32-bit builds,
-because Sozobon assumes 32-bit `long`s and pointers throughout. The VM has no 32-bit C library
-(`gcc-multilib` is not installed), so the expected outputs in `firmware/sozobon/tests/expected`
-were made on another machine and are checked in rather than made by the build.
+because Sozobon assumes 32-bit `long`s and pointers throughout. The expected outputs in
+`firmware/sozobon/tests/expected` were first made on another machine, since the VM had no 32-bit
+C library, and are checked in rather than made by the build. It has one now, and 32-bit builds of
+`hcc`, `top`, `jas` and `ld` on the VM -- the units `build.sbt` lists, with the flags it gives,
+plus `-DUNIXHOST -DLITTLE_ENDIAN` and `cross.c` for `jas` and `ld`, as their `make.unx` have it --
+reproduce all four files byte for byte.
+
+The package to install for that is `gcc-14-multilib`, not `gcc-multilib`. Debian's `gcc-multilib`
+conflicts with every cross compiler, and installing it removes `gcc-m68k-linux-gnu` without
+asking; `gcc-14-multilib` brings the same 32-bit libraries and conflicts with nothing.
 
 ### A library for hcc's programs
 
