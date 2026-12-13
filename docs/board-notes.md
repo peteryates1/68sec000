@@ -1630,12 +1630,12 @@ releasing `/CE` early (an otherwise sound change, so that `/CE` cannot outlive t
 makes it worse. Whether the damage is done by supply bounce inside the chip or by coupling into
 its own `/WE` at the package is not separated by these measurements; the remedy is the same.
 
-The load it is switching is heavy for a 10ns part (IS61WV25616EDBLL**-10**TLI; these notes had it
-as the 8ns `-8` until the fitted part was read): every data line goes to the CPU, the FPGA, a
-header pin and an LED with its 680R, and the whole carrier's 3V3 is decoupled by four 0402
-capacitors (C5-C8) fed through the module header. The LED topology, from the netlist: active-high
-lines go signal -> 680R -> LED -> 0V, active-low ones (including `/WE`) 3V3 -> 680R -> LED ->
-signal, so a high data line sources about 2mA into its LED.
+The load it is switching is heavy for a 10ns part (IS61WV25616EDBLL**-10**TLI, the part soldered on
+the board; the schematic's netlist names the 8ns `-8`, which is wrong, and these notes had followed
+it): every data line goes to the CPU, the FPGA, a header pin and an LED with its 680R, and the
+whole carrier's 3V3 is decoupled by four 0402 capacitors (C5-C8) fed through the module header. The
+LED topology, from the netlist: active-high lines go signal -> 680R -> LED -> 0V, active-low ones
+(including `/WE`) 3V3 -> 680R -> LED -> signal, so a high data line sources about 2mA into its LED.
 
 ### The fix, and what it costs
 

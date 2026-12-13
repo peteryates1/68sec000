@@ -16,7 +16,7 @@ to a C program compiled and run on the board itself, step by step.
 |---|---|
 | U1 | MC68SEC000FU20 -- QFP-64, 20MHz grade, run in 16-bit mode |
 | U2 | Waveshare CoreEP4CE6 module -- Cyclone IV E EP4CE6E22C8, 50MHz onboard oscillator |
-| U5 | IS61WV25616EDBLL-10TLI -- 256K x 16 SRAM (512KB) with on-chip ECC, 10ns, TSOP-II 44, industrial temperature |
+| U5 | IS61WV25616EDBLL-10TLI -- 256K x 16 SRAM (512KB) with on-chip ECC, 10ns, TSOP-II 44, industrial temperature. The schematic's netlist says `-8`; it is wrong, and this is the part soldered |
 | U3, U4 | CH340E USB-UART bridges on USB-C (J2 = UART0, J3 = UART1) |
 | J6 | microSD socket |
 | D3-D66 | 64 bus LEDs, 680R series, for stepping and visual inspection |
