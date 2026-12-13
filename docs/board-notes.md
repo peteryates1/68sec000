@@ -1907,19 +1907,108 @@ because Sozobon assumes 32-bit `long`s and pointers throughout. The VM has no 32
 (`gcc-multilib` is not installed), so the expected outputs in `firmware/sozobon/tests/expected`
 were made on another machine and are checked in rather than made by the build.
 
+### A library for hcc's programs
+
+`hcc` makes `int` 16 bits, as Atari's Alcyon compiler did, so its programs need a library of
+their own: `firmware/hcclib` (its README has the conventions). A 32-bit `int` is a switch in
+`param.h`, `NOLONGS`, and was tried first, but the code it makes is wrong in four places: the
+caller pushes a small constant, a `char` or a `short` in 2 bytes where the callee reads 4; a
+`switch` compares only the low word (`cmp.w #100000,d0`); a `short` index is scaled before it is
+widened; and `unsigned short` becomes 4 bytes, there being no separate type for it. The branch
+was never finished, and the library is 16-bit.
+
+It is K&R C and assembly, and the board builds it with its own tools: `tools/hcclib.py` sends the
+sources and runs `hcc`, `top`, `jas` and `ar` on each, 566 seconds in all. With no prototypes,
+every argument travels as its own type, which shapes the whole interface: `NULL` is `0L`, so it
+can be passed for a pointer; counts are `int` or `unsigned`, as K&R code passes them, with `l`
+forms taking a `long`; and the headers declare only functions that return something other than an
+`int`, since `hcc` rejects a second declaration that disagrees with the first. The first board run
+of `libtest` found one that was missing: `bsearch`, undeclared, came back as an `int` -- 16 bits
+of a pointer, sign-extended.
+
+The floating point is Motorola's FFP format, which is what `hcc` emits: a 24-bit mantissa, sign
+and 7-bit exponent, from 5.4e-20 to 9.2e18. `fpmath.s` rounds every result to nearest, ties to
+even; `printf` writes a float from its bits exactly, with integer arithmetic on its 64 integer
+and 112 fraction bits, and `strtod` reads one exactly, as a big integer divided by a power of five
+by repeated short division, which is exact because the floor of a floor is the floor of the
+whole. `tests/mkcases.py` computes every expected result with Python's fractions, so the tests
+check the library against arithmetic rather than against itself; the one disagreement on the
+first run was Python's, whose `'%#x' % 0` is `0x0` where C's is `0`.
+
+### Two bugs in hcc
+
+`ffptest` crashed the host's `hcc` before it ran: folding two float constants, `2.75 * 4.0`.
+`b2f` in `p2.c` calls `newfcon(np, x)`, and `newfcon` takes three arguments, the third the new
+leaf's flags. K&R C does not check, so the flags were whatever lay on the stack, and when they
+happened to include `C_AND_A` -- commutative and associative -- `confold` handed the leaf to
+`b_assoc`, which follows its children, and a leaf has none. The unary minus of a float constant
+made the same call. Both now pass flags; and `b2f` also folded `<=` as `>=` and the reverse, so
+`2.0 <= 3.0` was 0. `b2i`, the integer version, had them right. None of `hcc`'s own sources folds
+a float, which is why compiling them never met either.
+
+### top took eight minutes over one file
+
+The first build of the library on the board took 19 minutes, and more than half of that was
+`top` on two files: 487 seconds for `scanf.s` and 176 for `printf.s`, where the others took 4 to
+38. On the host the same run took 22ms, so nothing was looping; it was doing far more work than
+the file's size suggests. Counting found 5.7 million calls to `strcmp` for `scanf.s`, and 23,000
+for `io.s`, which is about as long. All of them came from `getsym`, which finds the block a label
+starts by searching a list of every label in the function, one `strcmp` each. `scan_ref`, in
+`health.c`, asks whether a register is still needed by walking the flow graph, and when a block
+holds a switch's jump table it looks up every `dc.l` entry's target with `getsym` -- for each
+register, at each step. `_doscan` and `_doprnt` are the library's two switch tables, 22
+entries each, in functions of 152 and 115 labels. `getsym` now hashes, through a 128-entry
+table, and `scanf.s` makes 113,000 calls to `strcmp`. `top`'s output is unchanged, byte for byte,
+for every library file and for the `ported` suite's `hcctest`.
+
+### The shell's line was 127 characters
+
+The same build's `ar rc` made a library of seven members, not fifteen, and said nothing. The
+shell reads a line into 128 bytes, the `ar` line was 266 characters, and the cut happened to fall
+on a space, so `ar` saw seven good names. The shell's line is now 256 bytes, which is what
+programs built on `firmware/libc` already took. `hcclib`'s startup reads the line through
+`DOS_ARGS`, not from the basepage, whose copy is cut at 126 characters as TOS's was; and
+`tools/hcclib.py` splits the archive's line across two `ar` commands to keep each under 200.
+
+`ar t` showed a second problem: a member called `hl.tmp/printf.`. `ar` stores a file under the
+name after the last path separator, and its separator was the Atari's `\`, so it stored the whole
+path, cut to the header's 14 characters. It is `/` now.
+
+### jas leaked two blocks a statement
+
+With the library built, `jas` ran out of memory assembling `libtest`: 100KB of assembly, most of
+it the expected results in `cases.h`. A program has the memory from the end of its bss to
+`$17E000`, less its stack, about 340KB for `jas`; run on the host with the same allocator,
+`jas` needed 623KB. Peak live memory was 580KB in 17,000 blocks, so the space was genuinely in
+use and not lost to fragmentation, and most of the blocks were 16 bytes. `yylex` copies each word
+it scans twice, into a 16-byte buffer and then an exact copy, and frees both when the word turns
+out to be a symbol -- but returns early, freeing neither, when it is a directive or a mnemonic,
+which is the first word of every statement. Freeing them there takes `libtest` to 248KB at its
+peak, most of it the code buffer `jas` keeps until the end, and the objects it makes are
+unchanged, byte for byte, for every file of the library and its tests. It also takes the
+allocator's work from 12 million list steps to 77,000: a freed block between two leaked ones
+could not merge with its neighbours, so the free list had grown to thousands of small pieces.
+
 ### The gate
 
 `ported` copies the current builds into a directory of its own and runs them from there, so it
 tests the tree rather than whatever `/bin` holds: the hand-made relocatable program and the six
 broken ones, `libctest` and `fptest` (their checks counted into its own), `cmp`, and the four
-tools against `tests/expected`, ending with the program they built running. 82 checks. The full
-gate, after a reconfigure of the FPGA: 10 suites, 334 checks, 0 failed (631s).
+tools against `tests/expected`, ending with the program they built running. 82 checks.
+
+`hcclib` does the same for the library. It copies the current tools, the library's sources and
+its two tests into a directory of its own, builds the library there by `tools/hcclib.py`'s own
+list of steps, checks that `ar t` lists the members in order, then builds `libtest` and `ffptest`
+against it and runs them, counting their checks into its own: 149 checks, in 18 minutes, nearly
+all of it compiling. The full gate, after a reconfigure of the FPGA:
+11 suites, 483 checks, 0 failed (1695s).
 
 ### Not done yet
 
-- A C library for the programs `hcc` makes. Its `int` is 16 bits, so `firmware/libc` cannot serve;
-  `firmware/hcclib` has the startup code and the system call stub so far.
-- Its runtime support: `lmul`/`ldiv`/`lrem` and their unsigned forms, and floating point in
-  Motorola's FFP format (`fpadd`, `fpmul`, `fpcmp`, `fpltof` and the rest).
 - `cc`, to run the passes itself, which needs a system call for one program to run another --
   now possible, since a relocatable child can load above its parent.
+- `hcc` looks for a quoted include in the root, not beside the source, since there is no current
+  directory; `-I` with the source's directory does instead.
+- `argv[0]` is `"prog"`: the DOS does not pass a program its own name.
+- `top` is still slow on a function with a switch table: 116 seconds for `scanf.s`, now in its
+  register analysis proper rather than in finding labels.

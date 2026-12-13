@@ -72,6 +72,12 @@ suite, `ported`, holds the loader, the C library programs are ported on, and the
 that: 10 suites, 334 checks, 0 failed (631s). See "Relocatable programs" and "A C compiler on the
 board" below.
 
+**And a C library for what it compiles.** `firmware/hcclib` -- stdio, `printf` and `scanf` with
+floats, `long` arithmetic, floating point in Motorola's FFP format rounded correctly, `malloc` and
+the rest -- is built by the board's own tools and installed in `/usr`, and programs that `hcc`
+compiles link against it on the board. A new suite, `hcclib`, builds it from the tree on the
+board and runs its tests: 11 suites, 483 checks, 0 failed (1695s). See "A library for its programs" below.
+
 Monitor commands:
 
 | command | does |
@@ -630,10 +636,11 @@ A> ls bin
      12847  libctest
      14049  fptest
       9240  cmp
-     74906  hcc
-     29617  top
+     74902  hcc
+     29724  top
      31285  jas
      19921  ld
+     14723  ar
 A> cat.bin test.txt
 A> t_dos.bin test.txt              (the dos suite: ends RESULT dos pass=94 fail=0, in 28s)
 A> hcc hello.c                     (Sozobon C -- see "A C compiler on the board")
@@ -850,10 +857,44 @@ same tool makes of the same input: the `ported` suite checks it, with the host's
 in under `firmware/sozobon/tests/expected`. Compiling `hcc`'s own seventeen sources on the board
 took 20 to 35 seconds each, with at most 82KB of heap and 1.7KB of stack.
 
-Not there yet: a C library for the programs `hcc` makes (its `int` is 16 bits, so it cannot share
-`firmware/libc`), its floating point (Motorola's FFP format), and a `cc` that runs the four passes
-itself. `firmware/hcclib` has the first two files of that library: `crt0.s` and the system call
-stub `dos.s`. See "Sozobon C on the board" in `docs/board-notes.md`.
+### A library for its programs
+
+`hcc` makes `int` 16 bits, as Atari's own compiler did, so its programs cannot use
+`firmware/libc`. `firmware/hcclib` is a library of their own: K&R C, with assembly for `long`
+multiplication and division and for floating point in Motorola's FFP format, which is what `hcc`
+emits. It has stdio over the DOS's files and the console, `printf` and `scanf` with floats,
+`atof` and `strtol`, strings, `ctype`, `malloc`, `qsort`, `setjmp` and `atexit`; its `README.md`
+lists all of it and what a program can assume. Floating point rounds every result to nearest,
+ties to even, and `printf` and `atof` convert exactly; the tests' expected values come from exact
+arithmetic in Python, not from the library.
+
+The board builds it with its own tools. `sbt installHcclib`, after `sbt installApps`, sends the
+sources and runs `hcc`, `top`, `jas` and `ar` on the board, installing the headers in
+`/usr/include`, `crt0.o` and `libc.a` in `/usr/lib`, and the sources in `/usr/src/libc` -- 566 seconds
+of compiling. A program then builds like this:
+
+```
+A> hcc demo/fact.c                                                  4.7s
+A> top demo/fact.s demo/fact2.s                                     2.2s
+A> jas -o demo/fact.o demo/fact2.s                                  2.5s
+A> ld -o demo/fact /usr/lib/crt0.o demo/fact.o /usr/lib/libc.a      7.8s
+A> demo/fact
+12! = 479001600, and 3 to the -12 is 1.88168e-06
+```
+
+The `hcclib` suite builds the library on the board from the tree, checks the archive, and builds
+and runs two tests, `libtest` (52 checks: `long` arithmetic, `printf` and `scanf`, strings,
+files, `malloc`, `setjmp`, arguments) and `ffptest` (13: every operation and conversion against
+exact results): 149 checks.
+
+Building it found four bugs in the 1991 tools, each fixed and marked: `hcc` crashed folding two
+float constants and folded `<=` as `>=`; `top` took eight minutes over `scanf.c`, searching every
+label in a function for each entry of a switch table; `jas` leaked two blocks a statement and ran
+out of memory on `libtest`; and `ar` stored members under their whole path. See "A library for
+hcc's programs" in `docs/board-notes.md`.
+
+Not there yet: a `cc` that runs the four passes itself, which needs a system call for one program
+to run another. See "Sozobon C on the board" in `docs/board-notes.md`.
 
 ## Tasks
 
@@ -868,6 +909,9 @@ stub `dos.s`. See "Sozobon C on the board" in `docs/board-notes.md`.
 | `sbt dbusTest` | load it and read the verdict (also readable with plain picocom) |
 | `sbt fitM68kProbe` | compile the bring-up bitstream (CPU held in reset) |
 | `sbt programM68kProbe` | load it over JTAG |
+| `sbt installDos` | write the DOS to the card as the boot image |
+| `sbt installApps` | put the programs that run under the DOS on the card, in `/bin` |
+| `sbt installHcclib` | build `hcc`'s C library on the board, into `/usr` (after `installApps`) |
 
 Watching the serial port:
 
