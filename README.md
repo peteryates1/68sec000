@@ -912,6 +912,8 @@ to run another. See "Sozobon C on the board" in `docs/board-notes.md`.
 | `sbt installDos` | write the DOS to the card as the boot image |
 | `sbt installApps` | put the programs that run under the DOS on the card, in `/bin` |
 | `sbt installHcclib` | build `hcc`'s C library on the board, into `/usr` (after `installApps`) |
+| `sbt sozobonRef` | check Sozobon's reference outputs against 32-bit host builds of its tools; no board needed |
+| `sbt updateSozobonRef` | rewrite those outputs, after a change to a tool that is meant to change them |
 
 Watching the serial port:
 

@@ -34,6 +34,9 @@
 //   sbt installApps               put the DOS programs on the card in /bin
 //   sbt installHcclib             build the C library for hcc's programs on the board, with the
 //                                 board's own tools, into /usr/lib; the headers to /usr/include
+//   sbt sozobonRef                build Sozobon's tools for the host, 32-bit, and check what they
+//                                 make against firmware/sozobon/tests/expected; no board needed
+//   sbt updateSozobonRef          rewrite tests/expected from those builds, after a deliberate change
 //
 // Tool locations are settings rather than hardcoded:
 //   sbt -DquartusBin=/opt/altera/25.1/quartus/bin fitM68kProbe
@@ -112,6 +115,8 @@ lazy val runDos = taskKey[Unit]("build the DOS, load it at $101000 and start it"
 lazy val installDos = taskKey[Unit]("build the DOS and install it on the card as the boot image")
 lazy val installApps = taskKey[Unit]("put the DOS programs on the card, in /bin, through the DOS itself")
 lazy val installHcclib = taskKey[Unit]("build firmware/hcclib on the board with its own tools, into /usr/lib")
+lazy val sozobonRef = taskKey[Unit]("check firmware/sozobon/tests/expected against 32-bit host builds of the tools")
+lazy val updateSozobonRef = taskKey[Unit]("rewrite firmware/sozobon/tests/expected from 32-bit host builds")
 lazy val sdSweep   = taskKey[Unit]("build the SD transport sweep (firmware/sdsweep)")
 lazy val sdSoak    = taskKey[Unit]("build the SD soak: many reads at the operating rate")
 lazy val tests68k  = taskKey[Unit]("build the on-board test suites (firmware/tests)")
@@ -641,6 +646,23 @@ def buildPorted(base: File, out: File, pfx: String, runtime: Seq[File], cflags: 
   bin
 }
 
+// Sozobon's four tools as both builds compile them -- portedApps for the board, sozobonReference
+// for the host: each tool's units, in firmware/sozobon/<tool>, and the defines it wants.
+val sozobonTools = Seq(
+  ("hcc", Seq("d2", "decl", "expr", "fix", "fun", "g2", "gen", "gsub", "gunk", "main", "md", "nodes",
+              "out_st", "p2", "pre", "tok", "subs_c"), Seq("-DUNIX")),
+  ("top", Seq("main", "io", "util", "sym", "func", "branch", "inst", "opcodes", "health", "data",
+              "peep1", "peep2", "peep3", "reg"), Seq()),
+  ("jas", Seq("cbuf", "cpy", "gen", "hdr", "lex", "main", "ops", "opt", "parse", "pass", "scan",
+              "sym"), Seq()),
+  ("ld",  Seq("main", "pass1", "pass2", "bio", "syms", "rel", "utls"), Seq("-DNHASH=64")))
+
+// What GCC is told for Sozobon's sources, for either machine; portedApps explains each flag.
+def sozobonFlags(sozo: File): Seq[String] =
+  Seq("-fsigned-char", "-std=c89", "-w", "-I" + (sozo / "include"),
+      "-fno-aggressive-loop-optimizations", "-fno-strict-aliasing", "-fwrapv",
+      "-fno-delete-null-pointer-checks", "-include", (sozo / "compat.h").toString)
+
 portedApps := {
   val base = (ThisBuild / baseDirectory).value
   val log  = streams.value.log
@@ -669,23 +691,76 @@ portedApps := {
   // after it round memory for ever -- a hang on the board that the host build never showed.
   // -fno-aggressive-loop-optimizations keeps the test; the other three cover type punning,
   // signed overflow and null checks, which old code relies on in the same way.
-  val sozoFlags = cflags ++ Seq("-fsigned-char", "-std=c89", "-w", "-I" + (sozo / "include"),
-                                "-fno-aggressive-loop-optimizations", "-fno-strict-aliasing",
-                                "-fwrapv", "-fno-delete-null-pointer-checks",
-                                "-include", (sozo / "compat.h").toString)
-  def sozobon(tool: String, units: Seq[String], extra: Seq[String] = Seq()): File =
-    buildPorted(base, m / tool, pfx, rt, sozoFlags ++ extra,
-                units.map(u => sozo / tool / s"$u.c"), tool, log)
-  val hcc = sozobon("hcc", Seq("d2", "decl", "expr", "fix", "fun", "g2", "gen", "gsub", "gunk", "main",
-                               "md", "nodes", "out_st", "p2", "pre", "tok", "subs_c"), Seq("-DUNIX"))
-  val top = sozobon("top", Seq("main", "io", "util", "sym", "func", "branch", "inst", "opcodes",
-                               "health", "data", "peep1", "peep2", "peep3", "reg"))
-  val jas = sozobon("jas", Seq("cbuf", "cpy", "gen", "hdr", "lex", "main", "ops", "opt", "parse",
-                               "pass", "scan", "sym"))
-  val ld  = sozobon("ld", Seq("main", "pass1", "pass2", "bio", "syms", "rel", "utls"),
-                    Seq("-DNHASH=64"))
+  val sozoFlags = cflags ++ sozobonFlags(sozo)
+  val tools = sozobonTools.map { case (tool, units, extra) =>
+    buildPorted(base, m / tool, pfx, rt, sozoFlags ++ extra, units.map(u => sozo / tool / s"$u.c"),
+                tool, log)
+  }
   val ar  = buildPorted(base, m / "ar", pfx, rt, sozoFlags, Seq(sozo / "tools" / "ar.c"), "ar", log)
-  tests ++ utils ++ Seq(hcc, top, jas, ld, ar)
+  tests ++ utils ++ tools :+ ar
+}
+
+// The reference outputs the `ported` suite holds the board's tools to, made by host builds of the
+// same tools. They are 32-bit builds, since Sozobon assumes 32-bit longs and pointers throughout,
+// with the board build's units and flags; jas and ld add what their make.unx gives a cross build,
+// -DUNIXHOST -DLITTLE_ENDIAN and cross.c, which put what they write in the 68000's byte order. The
+// steps are the ones the suite runs on the board. Neither test source includes a header -- a host
+// hcc would look in the host's /usr/include -- so nothing outside the tree goes into them. Returns
+// each output's name in tests/expected with the file just made.
+def sozobonReference(base: File, log: Logger): Seq[(String, File)] = {
+  val sozo = base / "firmware" / "sozobon"
+  val out  = base / "target" / "host32"
+  val work = out / "work"
+  IO.delete(out)
+  IO.createDirectory(work)
+  val cc = Seq("gcc", "-m32", "-O1") ++ sozobonFlags(sozo)
+  IO.write(out / "probe.c", "int main(void) { return 0; }\n")
+  if (Process(cc ++ Seq("-o", (out / "probe").toString, (out / "probe.c").toString)).!(
+        ProcessLogger(_ => (), _ => ())) != 0)
+    sys.error("gcc -m32 cannot build a 32-bit program here: install gcc-14-multilib -- not " +
+              "gcc-multilib, which conflicts with gcc-m68k-linux-gnu and removes it")
+  sozobonTools.foreach { case (tool, units, extra) =>
+    val cross = if (tool == "jas" || tool == "ld") Seq("-DUNIXHOST", "-DLITTLE_ENDIAN") else Seq()
+    val srcs  = (if (cross.isEmpty) units else units :+ "cross").map(u => (sozo / tool / s"$u.c").toString)
+    m68kRun(out, log)(cc ++ extra ++ cross ++ Seq("-o", tool) ++ srcs)
+  }
+  Seq(sozo / "tests" / "hcctest.c", sozo / "tests" / "hello.c",
+      base / "firmware" / "hcclib" / "crt0.s", base / "firmware" / "hcclib" / "dos.s")
+    .foreach(f => IO.copyFile(f, work / f.getName))
+  val t = (tool: String) => (out / tool).toString
+  Seq(Seq(t("hcc"), "hcctest.c"), Seq(t("top"), "hcctest.s", "hcctest2.s"),
+      Seq(t("jas"), "-o", "hcctest.o", "hcctest2.s"),
+      Seq(t("hcc"), "hello.c"), Seq(t("top"), "hello.s", "hello2.s"),
+      Seq(t("jas"), "-o", "hello.o", "hello2.s"), Seq(t("jas"), "-o", "crt0.o", "crt0.s"),
+      Seq(t("jas"), "-o", "dos.o", "dos.s"), Seq(t("ld"), "-o", "hello", "crt0.o", "hello.o", "dos.o"))
+    .foreach(m68kRun(work, log))
+  Seq("hcctest.s", "hcctest2.s", "hcctest.o", "hello").map(n => (n, work / n))
+}
+
+def sameBytes(a: File, b: File): Boolean =
+  b.exists && java.util.Arrays.equals(IO.readBytes(a), IO.readBytes(b))
+
+sozobonRef := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  val exp  = base / "firmware" / "sozobon" / "tests" / "expected"
+  val differ = sozobonReference(base, log).collect { case (n, f) if !sameBytes(f, exp / n) => n }
+  if (differ.nonEmpty)
+    sys.error(s"${differ.mkString(", ")} ${if (differ.size == 1) "differs" else "differ"} from " +
+              "tests/expected; what the tools made is in target/host32/work. If the change is " +
+              "meant, run updateSozobonRef")
+  log.info("all four reference outputs match tests/expected, byte for byte")
+}
+
+updateSozobonRef := {
+  val base = (ThisBuild / baseDirectory).value
+  val log  = streams.value.log
+  val exp  = base / "firmware" / "sozobon" / "tests" / "expected"
+  sozobonReference(base, log).foreach { case (n, f) =>
+    val same = sameBytes(f, exp / n)
+    if (!same) IO.copyFile(f, exp / n)
+    log.info(s"  ${if (same) "unchanged" else "updated  "}  $n")
+  }
 }
 
 // sbt "loadImage path/to/thing.bin"  or  sbt "loadImage path/to/thing.bin 110000"

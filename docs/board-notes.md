@@ -1905,10 +1905,13 @@ at `-O1`, evidently did not make it -- which is why only the board showed it. Th
 The board's outputs are compared with what host builds of the same tools make: 32-bit builds,
 because Sozobon assumes 32-bit `long`s and pointers throughout. The expected outputs in
 `firmware/sozobon/tests/expected` were first made on another machine, since the VM had no 32-bit
-C library, and are checked in rather than made by the build. It has one now, and 32-bit builds of
-`hcc`, `top`, `jas` and `ld` on the VM -- the units `build.sbt` lists, with the flags it gives,
-plus `-DUNIXHOST -DLITTLE_ENDIAN` and `cross.c` for `jas` and `ld`, as their `make.unx` have it --
-reproduce all four files byte for byte.
+C library, and are checked in rather than made by the build. It has one now, and `sbt sozobonRef`
+remakes them there and checks them, in a few seconds and without the board: it builds `hcc`,
+`top`, `jas` and `ld` for the host, 32-bit, from the units and with the flags the board build
+uses -- one list in `build.sbt` serves both -- plus `-DUNIXHOST -DLITTLE_ENDIAN` and `cross.c` for
+`jas` and `ld`, as their `make.unx` have it; runs the `ported` suite's steps; and compares the
+four outputs with `tests/expected`, byte for byte. A change to one of the tools that changes what
+it makes fails there first. When the change is meant, `sbt updateSozobonRef` rewrites the files.
 
 The package to install for that is `gcc-14-multilib`, not `gcc-multilib`. Debian's `gcc-multilib`
 conflicts with every cross compiler, and installing it removes `gcc-m68k-linux-gnu` without

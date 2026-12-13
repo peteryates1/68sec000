@@ -52,7 +52,9 @@ Not part of Sozobon:
 - `include/ar.h`: the Atari's `<ar.h>`, which `ld` includes when built natively, rebuilt from
   `ld/crossar.h`.
 - `tests/`: what the `ported` suite in `tools/runtests.py` compiles on the board, and in
-  `tests/expected/` what 32-bit host builds of the same tools made of it.
+  `tests/expected/` what 32-bit host builds of the same tools made of it. `sbt sozobonRef` makes
+  those host builds and checks the files, without the board; `sbt updateSozobonRef` rewrites them
+  after a change to a tool that is meant to change its output.
 
 The build is the `portedApps` task in `build.sbt`, with GCC on `firmware/libc`. Its flags matter:
 signed `char`, as on the Atari, and four that stop GCC exploiting undefined behaviour 1991
