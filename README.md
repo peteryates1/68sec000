@@ -7,6 +7,9 @@ a 68k in place of the 6502.
 
 Schematic: `SCH_MC68SEC000-CoreEP4CE6`.
 
+**New to the board?** [`docs/getting-started.md`](docs/getting-started.md) goes from a bare board
+to a C program compiled and run on the board itself, step by step.
+
 ## The board
 
 | part | role |
