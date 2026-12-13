@@ -285,7 +285,7 @@ class M68kGlueTop(rom: Seq[Int], spy: Boolean = false) extends Component {
     // words per million reads: original strobes 5,571 and 5,561 (controls at start and end),
     // ceEndRaw 9,734, ceLate 406, laneStag 0 -- and 0 in 19.3 million reads over every read style
     // and data pattern. t_fatfs, which failed deterministically, flipped fail/pass/fail/pass with
-    // the switch alone. The SRAM corrupts ITSELF when it turns on all 16 outputs at once: an 8ns
+    // the switch alone. The SRAM corrupts ITSELF when it turns on all 16 outputs at once: a 10ns
     // part driving 16 heavily loaded lines (CPU, FPGA, an LED and 680R, a header stub) off four
     // 0402s of decoupling for the whole carrier. Eight at a time does not. See
     // docs/board-notes.md, "The SRAM corrupts itself when all 16 outputs switch at once".

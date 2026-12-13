@@ -93,7 +93,7 @@ class M68kDbusTestTop extends Component {
     io.led := hb.msb
 
     // ---- the test sequence ----
-    // Six phases of four ticks (80ns) each. Uniform rather than minimal: the SRAM is an 8ns
+    // Six phases of four ticks (80ns) each. Uniform rather than minimal: the SRAM is a 10ns
     // part, so there is no reason to be clever, and equal phases make the waveform trivial to
     // reason about. Phase 1 is where WE# rises with data still driven -- that is the latch.
     val patRom = Vec(patterns.map(p => B(p, 16 bits)))

@@ -3,8 +3,8 @@
 // schematic SCH_MC68SEC000-CoreEP4CE6. Sibling project to w65c02-10m02sce144, same method, same
 // SpinalHDL -> Verilog -> Quartus -> board workflow, different CPU.
 //
-// The board: MC68SEC000 (QFP-64) on a 16-bit bus shared directly with an IS61WV25616 (256K x 16
-// SRAM), two CH340E USB-UART bridges, and a microSD socket. The FPGA observes the CPU's address
+// The board: an MC68SEC000FU20 (QFP-64, 20MHz grade) on a 16-bit bus shared directly with an
+// IS61WV25616EDBLL-10TLI (256K x 16 SRAM, 10ns), two CH340E USB-UART bridges, and a microSD socket. The FPGA observes the CPU's address
 // bus and drives only the strobes, /DTACK and -- for boot ROM and UART reads -- the data bus.
 //
 // Usage:

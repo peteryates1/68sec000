@@ -14,9 +14,9 @@ to a C program compiled and run on the board itself, step by step.
 
 | part | role |
 |---|---|
-| U1 | MC68SEC000, QFP-64, 16-bit mode |
+| U1 | MC68SEC000FU20 -- QFP-64, 20MHz grade, run in 16-bit mode |
 | U2 | Waveshare CoreEP4CE6 module -- Cyclone IV E EP4CE6E22C8, 50MHz onboard oscillator |
-| U5 | IS61WV25616, 256K x 16 SRAM (512KB), 8ns |
+| U5 | IS61WV25616EDBLL-10TLI -- 256K x 16 SRAM (512KB) with on-chip ECC, 10ns, TSOP-II 44, industrial temperature |
 | U3, U4 | CH340E USB-UART bridges on USB-C (J2 = UART0, J3 = UART1) |
 | J6 | microSD socket |
 | D3-D66 | 64 bus LEDs, 680R series, for stepping and visual inspection |
@@ -53,7 +53,7 @@ all sixteen bits passed. That pointed at `U1.53` rather than the module or the
 SRAM, and reflowing it fixed it. See `docs/board-notes.md`.
 
 And one fix in the glue for a board property: **the SRAM corrupts its own contents when it turns
-on all sixteen outputs at once.** It is an 8ns part driving a heavily loaded bus off light
+on all sixteen outputs at once.** It is a 10ns part driving a heavily loaded bus off light
 decoupling, and the damage it did -- to cells *near* the one being read, never written by any
 cycle -- was behind the intermittent FatFs, `DOS_READ` and stack failures that moved with every
 rebuild. A read-only stress test found it at about 5,600 changed words per million reads;
